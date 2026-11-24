@@ -1,0 +1,8 @@
+[Unit]
+Description=Poll durable CodePug release queue
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+Unit=codepug-updater.service
+[Install]
+WantedBy=timers.target

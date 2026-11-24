@@ -1,0 +1,11 @@
+.env
+agent-config/
+.git/
+__pycache__/
+*.pyc
+*.pem
+*.key
+release.json
+*.sqlite3
+*.sqlite3-*
+release-output/

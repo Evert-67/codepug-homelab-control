@@ -1,0 +1,13 @@
+[Unit]
+Description=CodePug independent signed release updater
+After=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/codepug-agent/agent.env
+ExecStart=/usr/bin/python3 -u /opt/codepug-updater/updater.py
+User=root
+UMask=0077
+TimeoutStartSec=2400
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

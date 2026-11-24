@@ -1,0 +1,32 @@
+name: CodePug tests and unsigned release assets
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Unit and API integration tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Syntax checks
+        run: |
+          python3 -m compileall -q agent hub release mcp_gateway.py
+          node --check hub/static/app.js
+          for f in *.sh release/*.sh; do bash -n "$f"; done
+      - name: Docker builds (no production credentials)
+        run: |
+          docker build -t codepug-ci-hub -f Dockerfile .
+          docker build -t codepug-ci-mcp -f Dockerfile.mcp .
+      - name: Prepare unsigned release assets
+        run: python3 release/build_release.py release-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-assets
+          path: release-output/
+          if-no-files-found: error

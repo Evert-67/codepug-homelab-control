@@ -1,0 +1,21 @@
+[Unit]
+Description=CodePug Homelab outbound agent
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/codepug-agent/agent.env
+ExecStart=/usr/bin/python3 -u /opt/codepug-agent/agent.py
+Restart=always
+RestartSec=20
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

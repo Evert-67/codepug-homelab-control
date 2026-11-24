@@ -1,0 +1,168 @@
+"""Run with python3 -m unittest discover -s tests -v (stdlib only)."""
+import hashlib
+import http.cookiejar
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, HTTPCookieProcessor
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hub import server as hub
+from agent import agent
+
+
+class HubIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        hub.DATA_PATH = Path(cls.temp.name) / 'test.sqlite3'
+        hub.TOKEN_MAP = {'EB-UBU-HOME': 'our-test-agent-token'}
+        hub.MCP_KEY = 'our-test-mcp-secret'
+        pwd='sufficiently-long-pass'
+        salt=b'fixed-test-salt0'
+        digest=hashlib.pbkdf2_hmac('sha256',pwd.encode(),salt,600000)
+        hub.PASSWORD_HASH='pbkdf2_sha256$'+salt.hex()+'$'+digest.hex()
+        hub.init_db()
+        cls.http=ThreadingHTTPServer(('127.0.0.1',0),hub.HubHandler)
+        cls.url='http://127.0.0.1:'+str(cls.http.server_port)
+        cls.thread=threading.Thread(target=cls.http.serve_forever,daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.http.shutdown()
+        cls.http.server_close()
+        cls.thread.join(timeout=3)
+        cls.temp.cleanup()
+
+    def setUp(self):
+        self.cookiejar=http.cookiejar.CookieJar()
+        self.client=build_opener(HTTPCookieProcessor(self.cookiejar))
+        self.csrf=''
+
+    def call(self,path,body=None,headers=None,expected=200):
+        h=headers or {}
+        if body is not None:
+            h={**h,'Content-Type':'application/json'}
+        req=Request(self.url+path, headers=h, data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with self.client.open(req,timeout=3) as resp:
+                status=resp.status
+                obj=json.load(resp)
+        except HTTPError as e:
+            status=e.code
+            obj=json.load(e)
+        self.assertEqual(status,expected,(path,obj))
+        return obj
+
+    def login(self):
+        res=self.call('/api/login',{'password':'sufficiently-long-pass'})
+        self.csrf=res['csrf']
+
+    def post_owner(self,path,value,expected=200):
+        return self.call(path,value,{'X-CSRF-Token':self.csrf},expected)
+
+    def headers_agent(self, valid=True):
+        return {'Authorization':'Bearer '+('our-test-agent-token' if valid else 'revoked-token'),
+                'X-Node':'EB-UBU-HOME'}
+
+    def headers_mcp(self):
+        return {'X-MCP-Key':'our-test-mcp-secret'}
+
+    def test_01_authentication_and_csrf(self):
+        self.call('/api/dashboard',expected=401)
+        self.call('/api/login',{'password':'wrong-pass'},expected=401)
+        self.login()
+        self.call('/api/dashboard')
+        self.call('/api/requests',{'node':'EB-UBU-HOME','action':'snapshot'},expected=403)
+
+    def test_02_mcp_request_needs_human_approval(self):
+        job=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'snapshot'},self.headers_mcp(),201)
+        self.assertEqual(job['status'],'pending')
+        waiting=self.call('/api/agent/next',headers=self.headers_agent())
+        self.assertIsNone(waiting['job'])
+        self.call('/api/requests/'+job['id']+'/approve',{},self.headers_mcp(),401)
+        self.login()
+        self.post_owner('/api/requests/'+job['id']+'/approve',{})
+        claimed=self.call('/api/agent/next',headers=self.headers_agent())
+        self.assertEqual(claimed['job']['id'],job['id'])
+        self.call('/api/agent/result',{'node':'EB-UBU-HOME','id':job['id'],
+                    'ok':True,'result':{'summary':'Testcontrole voltooid'}},self.headers_agent())
+        dashboard=self.call('/api/dashboard')
+        self.assertEqual(next(r for r in dashboard['jobs'] if r['id']==job['id'])['status'],'completed')
+
+    def test_03_revoked_agent_cannot_poll_or_report(self):
+        self.call('/api/agent/next',headers=self.headers_agent(False),expected=403)
+        self.call('/api/agent/heartbeat',{'node':'EB-UBU-HOME','snapshot':{}},
+                  self.headers_agent(False),expected=403)
+        self.call('/api/agent/heartbeat',{'node':'EB-UBU-HOME',
+                  'snapshot':{'hostname':'EB-UBU-HOME','docker':{'containers':[]}}},self.headers_agent())
+        self.login()
+        self.assertFalse(self.call('/api/dashboard')['nodes']['EB-UBU-HOME']['offline'])
+
+    def test_04_request_deny_and_invalid_action(self):
+        self.login()
+        self.post_owner('/api/requests',{'node':'EB-UBU-HOME','action':'shell','target':'rm -rf /'},400)
+        self.post_owner('/api/requests',{'node':'nonexistent','action':'snapshot','target':''},400)
+        requested=self.post_owner('/api/requests',{'node':'EB-UBU-HOME','action':'apt_upgrade'},201)
+        self.post_owner('/api/requests/'+requested['id']+'/deny',{})
+        self.assertEqual(next(r for r in self.call('/api/dashboard')['jobs']
+                              if r['id']==requested['id'])['status'],'denied')
+
+    def test_05_local_agent_policy_blocks_changes(self):
+        p={'allow_apt_refresh':False,'allow_apt_upgrade':False,'restart_containers':[]}
+        for action,target in [('apt_upgrade',''),('apt_refresh',''),('restart_container','homarr')]:
+            r=agent.execute(action,target,p)
+            self.assertFalse(r['ok'])
+            self.assertIn('Geblokkeerd',r['summary'])
+
+    def test_06_duplicate_completion_blocked(self):
+        requested=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'apt_simulate'},self.headers_mcp(),201)
+        self.login()
+        self.post_owner('/api/requests/'+requested['id']+'/approve',{})
+        self.call('/api/agent/next',headers=self.headers_agent())
+        b={'node':'EB-UBU-HOME','id':requested['id'],'ok':True,'result':{'summary':'ok'}}
+        self.call('/api/agent/result',b,self.headers_agent())
+        self.call('/api/agent/result',b,self.headers_agent(),409)
+
+    def test_08_report_and_large_snapshot(self):
+        self.call('/api/mcp/report', {'report':'test'}, expected=403)
+        self.call('/api/mcp/report', {'report':'test'}, self.headers_mcp(), 201)
+        self.call('/api/mcp/report', {'report':'x'*601}, self.headers_mcp(), 400)
+        self.call('/api/agent/heartbeat', {'node':'EB-UBU-HOME','snapshot':{'large':'x'*140000}}, self.headers_agent())
+        self.assertTrue(any(e['kind']=='mcp_report' for e in self.call('/api/mcp/events',headers=self.headers_mcp())['events']))
+
+    def test_07_read_endpoints_and_no_untrusted_mcp(self):
+        self.call('/healthz')
+        self.call('/api/mcp/status',expected=403)
+        self.call('/api/mcp/status',headers=self.headers_mcp())
+        self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'snapshot'},expected=403)
+
+
+class V11Tests(unittest.TestCase):
+    def test_inventory_long_output(self):
+        rows = [json.dumps({'Names': 'container'+str(i), 'Image': 'x'*100, 'State':'running', 'Status':'Up'}) for i in range(60)]
+        with patch.object(agent, 'proc', return_value={'ok':True,'output':'\n'.join(rows)}) as run:
+            self.assertEqual(agent.docker_status()['count'], 60)
+            self.assertIsNone(run.call_args.kwargs['limit'])
+
+    def test_log_policy_and_redaction(self):
+        policy = {'log_containers':['fileflows']}
+        self.assertFalse(agent.execute('docker_logs','other',policy)['ok'])
+        with patch.object(agent,'proc',return_value={'ok':True,'output':'password=secret123 Bearer abc','stderr':'secret'}) as run:
+            r=agent.execute('docker_logs','fileflows',policy)
+            self.assertNotIn('secret123',r['output'])
+            self.assertNotIn('abc',r['output'])
+            self.assertNotIn('stderr',r)
+            self.assertEqual(run.call_args.args[0][-1],'fileflows')
+
+
+if __name__ == '__main__':
+    unittest.main()

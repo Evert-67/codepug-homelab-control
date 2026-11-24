@@ -1,0 +1,13 @@
+{
+  "allow_apt_refresh": false,
+  "allow_apt_upgrade": false,
+  "restart_containers": [],
+  "log_containers": [],
+  "image_checks": [],
+  "compose_updates": {},
+  "services": [],
+  "allow_network_diagnosis": false,
+  "allow_reboot": false,
+  "backup_paths": [],
+  "allow_release_updates": false
+}

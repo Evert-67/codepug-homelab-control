@@ -1,0 +1,12 @@
+.env
+agent-config/
+__pycache__/
+*.pyc
+.DS_Store
+release-output/
+*.pem
+*.key
+release.json
+*.sqlite3
+*.sqlite3-*
+manifest.sig

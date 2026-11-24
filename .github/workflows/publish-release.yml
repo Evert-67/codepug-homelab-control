@@ -1,0 +1,100 @@
+name: Review and publish signed CodePug release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer, e.g. 1.4.0 (must match VERSION)'
+        required: true
+        type: string
+      commit_sha:
+        description: 'Reviewed full Git commit SHA (40 hex characters)'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: codepug-signed-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate requested version and commit
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          COMMIT_INPUT: ${{ inputs.commit_sha }}
+        run: |
+          [[ "$VERSION_INPUT" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]
+          [[ "$COMMIT_INPUT" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+      - name: Test and build reviewed source
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          COMMIT_INPUT: ${{ inputs.commit_sha }}
+        run: |
+          [[ $(cat VERSION) == "$VERSION_INPUT" && $(git rev-parse HEAD) == "$COMMIT_INPUT" ]]
+          python3 -m unittest discover -s tests -v
+          node --check hub/static/app.js
+          for f in *.sh release/*.sh; do bash -n "$f"; done
+          docker build -t codepug-ci-hub -f Dockerfile .
+          docker build -t codepug-ci-mcp -f Dockerfile.mcp .
+          python3 release/build_release.py release-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-output/
+          if-no-files-found: error
+  publish:
+    needs: build
+    # Configure this environment with required owner reviewer and protected branches BEFORE adding key.
+    environment: release-signing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-output
+      - name: Verify manifest and sign reviewed assets
+        working-directory: release-output
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          SIGNING_KEY: ${{ secrets.CODEPUG_RELEASE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          p=pathlib.Path('.')
+          d=json.loads((p/'manifest.json').read_bytes())
+          assert set(x.name for x in p.iterdir())=={'manifest.json','codepug-agent.zip','codepug-hub.zip'}
+          assert d['schema']==d['updater_protocol']==1 and d['version']==os.environ['VERSION_INPUT']
+          assert set(d['assets'])=={'codepug-agent.zip','codepug-hub.zip'}
+          for name,meta in d['assets'].items():
+              raw=(p/name).read_bytes();assert len(raw)==meta['size'] and hashlib.sha256(raw).hexdigest()==meta['sha256']
+          PY
+          key=$(mktemp); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          openssl dgst -sha256 -sign "$key" -out manifest.sig manifest.json
+          sha256sum manifest.json
+      - name: Publish immutable-by-convention release (never replace an existing tag/release)
+        working-directory: release-output
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_INPUT: ${{ inputs.version }}
+          COMMIT_INPUT: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION_INPUT" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ && "$COMMIT_INPUT" =~ ^[0-9a-f]{40}$ ]]
+          tag="v$VERSION_INPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then echo 'Release bestaat al'; exit 1; fi
+          # A pre-existing tag must also be reviewed; refuse it rather than silently sign another commit.
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then echo 'Tag bestaat al'; exit 1; fi
+          sha=$(sha256sum manifest.json | cut -d' ' -f1)
+          gh release create "$tag" codepug-agent.zip codepug-hub.zip manifest.json manifest.sig --target "$COMMIT_INPUT" --title "CodePug $VERSION_INPUT" --notes "Manifest SHA256: $sha. Goedgekeurd releaseproces; commit $COMMIT_INPUT."

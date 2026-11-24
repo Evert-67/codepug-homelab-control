@@ -1,0 +1,39 @@
+name: codepug-homelab
+services:
+  hub:
+    build: { context: ., dockerfile: Dockerfile }
+    image: codepug-homelab-hub:1.3.0
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - '192.168.2.20:8780:8780'
+    volumes:
+      - hub_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    pids_limit: 128
+    mem_limit: 256m
+  mcp:
+    profiles: ['mcp']
+    build: { context: ., dockerfile: Dockerfile.mcp }
+    image: codepug-homelab-mcp:1.3.0
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HUB_INTERNAL: 'http://hub:8780'
+    ports:
+      - '192.168.2.20:8781:8781'
+    depends_on:
+      hub: { condition: service_healthy }
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    pids_limit: 128
+    mem_limit: 256m
+volumes:
+  hub_data:

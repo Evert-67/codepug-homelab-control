@@ -1,0 +1,99 @@
+'use strict';
+let csrf = '';
+const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot'];
+let detailNode='';
+let current = {nodes:{}, jobs:[],events:[]};
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, a => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[a]));
+const time = t => t ? new Date(t*1000).toLocaleString('nl-NL') : '—';
+const ago = t => !t ? 'nog niet gezien' : Math.max(0,Math.floor((Date.now()/1000-t)/60)) + ' min geleden';
+const pct = (used,total) => total > 0 ? Math.max(0,Math.min(100,Math.round(used/total*100))) : 0;
+const fmtGB = b => Number.isFinite(+b) ? (+b/1073741824).toFixed(1)+' GB' : '—';
+async function api(path,payload) {
+  const opts = {credentials:'same-origin',headers:{}};
+  if(payload !== undefined){opts.method='POST';opts.headers['Content-Type']='application/json';opts.headers['X-CSRF-Token']=csrf;opts.body=JSON.stringify(payload);}
+  const res=await fetch(path,opts); const value=await res.json();
+  if(!res.ok) throw new Error(value.error || 'Verzoek mislukt');
+  return value;
+}
+function error(msg){$('error').textContent=msg;$('error').classList.remove('hidden');setTimeout(()=>$('error').classList.add('hidden'),7000);}
+function metric(label, n){return `<div class="stat"><div class="label">${esc(label)}</div><div class="number">${esc(n)}</div><div class="note">Laatste status van verbonden agents</div></div>`;}
+function renderInventory(){
+  const q=$('docker-search').value.toLowerCase(), filter=$('docker-filter').value, sort=$('docker-sort').value;
+  const rows=Object.entries(current.nodes||{}).flatMap(([name,n])=>(n.docker?.containers||[]).map(c=>({...c,node:name,offline:n.offline})));
+  const issue=c=>c.state!=='running'||/unhealthy/i.test(c.status||'');
+  const shown=rows.filter(c=>[c.node,c.name,c.image].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
+  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+function renderDetail(){
+  const n=current.nodes[detailNode]; $('server-detail').classList.toggle('hidden',!n); $('server-cards').classList.toggle('hidden',!!n); if(!n)return;
+  $('server-detail').innerHTML=`<a href="#servers">← Alle servers</a><h3>${esc(detailNode)}</h3><p>${esc(n.platform)} · agent ${esc(n.agent_version)} · uptime ${Math.floor((n.uptime_s||0)/86400)} dagen · load ${esc((n.load||[]).join(' / '))}</p><p>RAM beschikbaar ${fmtGB(n.memory?.available)} · opslag vrij ${fmtGB(n.disk?.free)}</p><p>Docker: ${esc(n.docker?.error|| (n.docker?.truncated?'Inventaris begrensd':'Laatste inventaris'))}</p><details><summary>${esc(n.packages?.count??'?')} pakketupdates (cache)</summary><p>${esc(n.packages?.note||'')} · ${time(n.packages?.checked_at)}</p><pre>${esc((n.packages?.details||n.packages?.packages||[]).join('\n'))}</pre></details><button class="ghost" id="detail-docker">Docker bekijken</button>`;
+}
+function renderAlerts(){
+ const alerts=[];for(const [name,n] of Object.entries(current.nodes||{})){if(n.offline)alerts.push(name+' offline');if(n.docker?.error||n.docker?.truncated)alerts.push(name+' Docker-inventaris onvolledig');for(const c of n.docker?.containers||[])if(c.state==='restarting'||/unhealthy/i.test(c.status||''))alerts.push(name+' · '+c.name+' · '+c.status);for(const [key,free] of [['memory','available'],['disk','free']])if(n[key]?.total&&n[key][free]/n[key].total<.15)alerts.push(name+' · '+key+' minder dan 15% vrij');}
+ $('alert-list').innerHTML=alerts.length?alerts.map(a=>`<p>${esc(a)}</p>`).join(''):'Geen acute meldingen in de ontvangen snapshots.';
+}
+function renderCapabilities(){ $('capabilities').innerHTML=`<h3>Hub ${esc(current.version||'onbekend')}</h3><p>Dashboardverbinding actief. Verwachte MCP-catalogus (geen bewijs dat ChatGPT alle tools heeft geladen):</p><ul>${(current.mcp_tools||[]).map(t=>`<li>${esc(t)}</li>`).join('')}</ul><p>Nieuwe acties vereisen lokale opt-in en dashboardgoedkeuring.</p>`; }
+function route(){const raw=location.hash.slice(1)||'overview'; const [page,encoded]=raw.split('/');const valid=['overview','servers','docker','requests','activity','prompts','settings','releases'];const active=valid.includes(page)?page:'overview';try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}for(const id of [...valid,'stats','alerts'])$(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));renderDetail();window.scrollTo(0,0);}
+function renderAudit(){
+  $('events').innerHTML=(current.events||[]).filter(e=>JSON.stringify(e).toLowerCase().includes($('audit-search').value.toLowerCase())).map(e=>`<div class="event"><div class="event-icon">${e.kind==='failed'?'!':e.kind==='completed'?'✓':'↳'}</div><div class="event-main"><strong>${esc(e.kind)} ${esc(e.node)}</strong><small>${esc(e.detail)}</small></div><span class="event-time">${time(e.at)}</span></div>`).join('') || '<div class="empty">Nog geen gebeurtenissen.</div>';
+}
+function render(){
+  const nodes=Object.entries(current.nodes || {}); const online=nodes.filter(([,n])=>!n.offline);
+  const containers=online.flatMap(([,n])=>n.docker?.containers||[]);
+  const problems=containers.filter(c=>c.state!=='running'||/unhealthy/i.test(c.status||''));
+  const updates=online.reduce((s,[,n])=>s+(n.packages?.count||0),0);
+  $('stats').innerHTML=metric('Servers bereikbaar',`${online.length} / ${nodes.length}`)+metric('Docker-containers',containers.length)+metric('Aandacht vereist',problems.length)+metric('Mogelijke updates',updates);
+  $('server-cards').innerHTML=nodes.map(([name,n])=>{
+    const c=n.docker?.containers||[], running=c.filter(x=>x.state==='running').length;
+    const mm=n.memory||{}, dd=n.disk||{};
+    const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
+    return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
+  }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
+  renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
+  if(current.nodes[sel]) nodeSelect.value=sel;
+  const pending=(current.jobs||[]).filter(j=>j.status==='pending');
+  $('pending').innerHTML=pending.map(j=>`<div class="request"><div class="request-head"><b>${esc(j.action)} ${esc(j.target)}</b><span class="pill warn">Goedkeuring vereist</span></div><span class="muted">${esc(j.node)} · ${time(j.created_at)} · ${esc(j.created_by)}</span><small>${esc(j.reason)}</small><div class="actions"><button class="smallbtn" data-decision="approve" data-id="${esc(j.id)}">✓ Goedkeuren</button><button class="smallbtn deny" data-decision="deny" data-id="${esc(j.id)}">× Weigeren</button></div></div>`).join('') || '<div class="empty">Geen opdrachten die goedkeuring nodig hebben.</div>';
+  $('jobrows').innerHTML=(current.jobs||[]).slice(0,30).map(j=>`<tr><td>${esc(j.node)}</td><td>${esc(j.action)} ${esc(j.target)}</td><td>${time(j.created_at)}</td><td><span class="pill ${j.status==='failed'||j.status==='denied'?'bad':j.status==='pending'||j.status==='approved'?'warn':''}">${esc(j.status)}</span></td><td >${j.result?`<details><summary>Bekijk resultaat</summary><pre>${esc(j.result)}</pre></details>`:esc(j.reason||'—')}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nog geen opdrachten.</td></tr>';
+  renderAudit();
+  $('last-refresh').textContent='Bijgewerkt '+new Date().toLocaleTimeString('nl-NL');
+  $('hub-state').textContent='online';
+}
+async function refresh(){try{current=await api('/api/dashboard');render();}catch(e){if(e.message==='Niet ingelogd'){$('login-layer').classList.remove('hidden');}else error(e.message);}}
+async function auth(){try{const a=await api('/api/auth');if(a.authenticated){csrf=a.csrf;$('login-layer').classList.add('hidden');await refresh();}else $('login-layer').classList.remove('hidden');}catch(e){error(e.message);}}
+$('login-form').addEventListener('submit',async ev=>{ev.preventDefault();try{const r=await api('/api/login',{password:$('password').value});csrf=r.csrf;$('password').value='';$('login-error').textContent='';$('login-layer').classList.add('hidden');await refresh();}catch(e){$('login-error').textContent=e.message;}});
+$('logout').addEventListener('click',async()=>{try{await api('/api/logout',{});}catch(e){}csrf='';$('login-layer').classList.remove('hidden');});
+$('refresh').addEventListener('click',refresh);
+$('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=$('action').value==='schedule_reboot'?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
+$('submit-request').addEventListener('click',async()=>{const action=$('action').value;try{await api('/api/requests',{node:$('node').value,action,target:targetActions.includes(action)?$('target').value.trim():'',reason:$('reason').value.trim()});$('reason').value='';await refresh();}catch(e){error(e.message);}});
+$('pending').addEventListener('click',async e=>{const b=e.target.closest('button[data-decision]');if(!b)return;const yes=b.dataset.decision==='approve';if(yes&&!confirm('Deze opdracht echt goedkeuren? De agent kan direct beginnen.'))return;try{await api('/api/requests/'+b.dataset.id+'/'+b.dataset.decision,{});await refresh();}catch(e){error(e.message);}});
+const prompts=[
+  ['Controle registreren','Voer een gezondheidscontrole uit en registreer een korte samenvatting met homelab_report_check. Wijzig geen servers.'],
+  ['Containerlogs','Vraag de logs van de genoemde container ter goedkeuring aan. Analyseer het resultaat pas nadat ik heb goedgekeurd.'],
+  ['Gezondheidscheck','Controleer de gezondheid van al mijn homelabservers via CodePug Homelab MCP. Geef RAM, opslag, uptime, Docker-status en top-3 risico’s. Verander niets.'],
+  ['Docker-problemen','Bekijk alle gestopte en unhealthy containers. Maak onderscheid tussen bewust gestopt en vermoedelijk defect. Onderzoek eerst; vraag goedkeuring voor acties.'],
+  ['Beschikbare updates','Controleer de beschikbare Ubuntu-updates op mijn servers. Geef prioriteit aan beveiligingsupdates en adviseer een veilige volgorde. Voer niets uit zonder dashboardgoedkeuring.'],
+  ['Onderhoud voorstellen','Stel een veilig onderhoudsplan op voor EB-UBU-HOME, EB-UBU-MEDIA, EB-UBU-ARR en EB-RASP1. Maak zo nodig afzonderlijke verzoeken aan die ik in het dashboard kan goedkeuren.'],
+  ['Docker-herstart','Onderzoek waarom een specifieke container faalt; toon eerst relevante status en afhankelijkheden. Dien een herstartverzoek in, maar voer niet zelf een goedkeuring uit.'],
+  ['Wat is er gebeurd?','Lees het activiteitenlogboek van CodePug Homelab MCP en vat samen welke controles en onderhoudsopdrachten zijn aangevraagd, goedgekeurd, mislukt of uitgevoerd.']
+];
+$('prompt-cards').innerHTML=prompts.map(([title,prompt],i)=>`<button class="prompt" data-prompt="${i}"><span class="symbol">✦</span><b>${esc(title)}</b><small>${esc(prompt)}</small></button>`).join('');
+$('prompt-cards').addEventListener('click',async e=>{const b=e.target.closest('[data-prompt]');if(!b)return;try{await navigator.clipboard.writeText(prompts[+b.dataset.prompt][1]);b.querySelector('b').textContent='Gekopieerd ✓';setTimeout(()=>b.querySelector('b').textContent=prompts[+b.dataset.prompt][0],1700);}catch(e){error('Kopiëren werkt alleen via HTTPS of localhost; selecteer de prompt handmatig.');}});
+for(const id of ['docker-search','docker-filter','docker-sort'])$(id).addEventListener('input',renderInventory);
+$('server-cards').addEventListener('click',e=>{const b=e.target.closest('[data-server]');if(b)location.hash='servers/'+encodeURIComponent(b.dataset.server);});
+$('server-detail').addEventListener('click',e=>{if(e.target.id==='detail-docker'){$('docker-search').value=detailNode;renderInventory();location.hash='docker';}});
+$('inventory').addEventListener('click',e=>{const b=e.target.closest('[data-log]');if(b){$('node').value=b.dataset.node;$('action').value='docker_logs';$('action').dispatchEvent(new Event('change'));$('target').value=b.dataset.log;location.hash='requests';}});
+$('audit-search').addEventListener('input',renderAudit);
+$('audit-export').addEventListener('click',()=>{const blob=new Blob([JSON.stringify({generated_at:current.generated_at,events:current.events,jobs:current.jobs},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='codepug-audit.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
+window.addEventListener('hashchange',route);route();
+const savedTheme=localStorage.getItem('cp-theme')||'dark';document.documentElement.dataset.theme=savedTheme;
+$('theme').addEventListener('click',()=>{const t=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=t;localStorage.setItem('cp-theme',t);});
+auth();setInterval(()=>{if($('autorefresh').checked && $('login-layer').classList.contains('hidden') && !document.querySelector('details[open] pre'))refresh();},60000);
+
+function renderReleases(){
+  $('release-ready').innerHTML=Object.entries(current.nodes||{}).map(([name,n])=>`<p>${esc(name)} — ${esc(n.agent_version||'onbekend')} · ${n.updater_ready&&!n.offline?'Lokaal gereed (gemeld)':'Niet gereed'}</p>`).join('');
+  $('release-plans').innerHTML=(current.rollouts||[]).map(r=>`<div class="panel"><h3>${esc(r.target.split('@')[0])} · ${esc(r.status)}</h3><p class="release-hash">Manifest SHA256: ${esc(r.target.split('@')[1])}</p><p>${esc(r.reason)}</p>${r.steps.map(j=>`<p>${esc(j.node)} / ${esc(j.action)} — ${esc(j.status)} ${j.result?`<details><summary>Resultaat</summary><pre>${esc(j.result)}</pre></details>`:''}</p>`).join('')}${r.status==='pending'?`<button class="primary" data-release="${esc(r.id)}" data-choice="approve">Deze release goedkeuren</button> <button class="ghost" data-release="${esc(r.id)}" data-choice="deny">Weigeren</button>`:r.status==='running'?`<button class="ghost" data-release="${esc(r.id)}" data-choice="stop">Stop na huidige stap</button>`:''}</div>`).join('')||'<p class="muted">Nog geen releaseplannen.</p>';
+}
+$('release-request').addEventListener('click',async()=>{try{await api('/api/releases',{target:$('release-target').value.trim(),reason:'Dashboard releaseplan'});await refresh();}catch(e){error(e.message);}});
+$('release-plans').addEventListener('click',async e=>{const b=e.target.closest('[data-release]');if(!b)return;const r=(current.rollouts||[]).find(x=>x.id===b.dataset.release);if(!r)return;if(b.dataset.choice==='stop'&&!confirm('Stop de uitrol na de eventuele lopende stap?'))return;if(b.dataset.choice==='approve'&&!confirm('Controleer lokaal de ondertekende manifestchecksum. Installeer '+r.target+' op vier agents en de hub?'))return;try{await api('/api/releases/'+r.id+'/'+b.dataset.choice,{});await refresh();}catch(e){error(e.message);}});

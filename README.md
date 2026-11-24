@@ -1,0 +1,117 @@
+# Release 1.3.0
+
+Zie **UPGRADE.md** voor de upgrade en **RELEASE-MANAGEMENT.md** voor private GitHub, TLS, signing en centrale uitrol. Zie **docs/UPGRADE-v1.2.md** voor geërfde onderhoudsrechten. Onderstaande oorspronkelijke installatiehandleiding blijft als achtergrond beschikbaar.
+
+# CodePug Homelab Control — v1.0 (installatiepakket)
+
+Een nieuw dashboard op **EB-UBU-HOME** (`192.168.2.20`), plus een beperkte Linux-agent op andere servers. Er is **geen Docker-socket in de dashboardcontainer**. Het dashboard laat de gezondheid, status, Ubuntu-updates, goedkeuringsverzoeken en gebeurtenissen zien. Er zijn zes klikbare ChatGPT-prompts.
+
+## Wat is inbegrepen?
+
+- `compose.yaml` + `Dockerfile`: het dashboard op poort **8780** (alleen het bekende LAN-IP).
+- `hub/`: webdashboard en kleine HTTP API, met Python standard library en SQLite auditlog.
+- `agent/`: agent voor EB-UBU-HOME, EB-UBU-MEDIA, EB-UBU-ARR en EB-RASP1. Draait onder systemd op de host, niet in Docker. Alle verbindingen **worden door de agent gestart** richting de hub. Er is geen inkomende SSH- of API-poort op de agents nodig.
+- `mcp_gateway.py` + `Dockerfile.mcp`: optionele aparte MCP v2-service op **8781**, standaard *niet* gestart. Alleen inschakelen nadat authenticatie en HTTPS bij de reverse proxy geregeld zijn.
+- `tests/`: geïntegreerde tests van inloggen, goedkeuring, agent-keys en allowlists.
+
+## Stap 1 — op EB-UBU-HOME
+
+Kopieer de uitgepakte map naar `/opt/codepug-homelab-control/`, ga naar die map en start:
+
+```bash
+cd /opt/codepug-homelab-control
+python3 bootstrap.py
+# Kies een wachtwoord van minimaal 12 tekens
+sudo docker compose up -d --build hub
+sudo docker compose ps
+```
+
+Open op je eigen netwerk: **http://192.168.2.20:8780**. Meld je aan met je zojuist gekozen wachtwoord.
+
+`bootstrap.py` maakt lokaal `.env` met een **gehasht** adminwachtwoord, een interne MCP-brugkey en unieke agent-tokens. Er worden vier privébestanden in `agent-config/` gemaakt. Ze zitten expres **niet** vooraf in deze ZIP. Bewaar ze privé. Een tweede bootstrap verandert bestaande sleutels niet.
+
+De dashboarddata wordt opgeslagen in een Docker named volume `codepug-homelab_hub_data`; dit blijft bestaan na het bijwerken van de container. Zorg voor periodieke back-ups van het volume.
+
+## Stap 2 — agent op EB-UBU-HOME
+
+```bash
+sudo ./install-agent.sh EB-UBU-HOME
+sudo journalctl -u codepug-agent --no-pager -n 30
+```
+
+Als de agent data naar de hub kan sturen, verschijnt HOME binnen ongeveer een minuut als online. De configuratie is te vinden in `/etc/codepug-agent/agent.env` en `/etc/codepug-agent/allowlist.json`.
+
+## Stap 3 — overige servers
+
+Doe voor elke host (**EB-UBU-MEDIA**, **EB-UBU-ARR**, **EB-RASP1**): kopieer **alleen** `agent/`, `install-agent.sh` en `agent-config/HOSTNAAM.env` veilig naar de host (kopieer **niet** de centrale `.env` en geen tokens van andere hosts), samen met het bij die host horende `agent-config/HOSTNAAM.env`. Draai daar:
+
+```bash
+sudo ./install-agent.sh EB-UBU-MEDIA
+# Op de ARR-host: EB-UBU-ARR; op de Raspberry Pi: EB-RASP1
+```
+
+Elke agent communiceert via `CP_HUB` in zijn eigen env-bestand. Alle vier staan standaard op `http://192.168.2.20:8780`; bij gebruik buiten volledig vertrouwd LAN **vervang dit door een beveiligd HTTPS-adres met geldig certificaat**. Deel nooit de agent-tokens, `.env` of een complete `agent-config/`-map met andere gebruikers of via GitHub.
+
+### Let op bij de Raspberry Pi
+
+Dit project gebruikt `python3`, systemd en optioneel `docker` en `apt`. Controleer op EB-RASP1 dat dit geïnstalleerd is. Docker hoeft niet te draaien; de agent laat dan alleen de overige servergegevens zien.
+
+## Stap 4 — welke acties zijn toegestaan?
+
+Het dashboard en ChatGPT kunnen een verzoek indienen. Een verzoek blijft eerst op **pending**. Alleen een ingelogde eigenaar kan het in het dashboard goedkeuren of weigeren. Een agent voert ook na goedkeuring uitsluitend toegestane acties uit.
+
+Bewerk **op elke host** `/etc/codepug-agent/allowlist.json`:
+
+```json
+{
+  "allow_apt_refresh": false,
+  "allow_apt_upgrade": false,
+  "restart_containers": []
+}
+```
+
+Voorbeeld: voeg `"homarr"` toe aan `restart_containers` om alleen die specifieke container te kunnen herstarten, na goedkeuring in het dashboard. Zet `allow_apt_refresh` op true om `apt-get update` mogelijk te maken. Zet `allow_apt_upgrade` alleen op true als je expliciet reguliere Ubuntu-upgrades op die host wilt toestaan; Ubuntu-upgrades kunnen diensten onderbreken of een herstart vereisen. Er is **geen** vrije shell, `docker exec`, Docker socket passthrough, automatische goedkeuring, `dist-upgrade`, verwijderactie of ongecontroleerde container update.
+
+De opdracht `apt_simulate` voert `apt-get -s upgrade` uit en verandert geen pakketten. De weergegeven pakketlijst kan verouderd zijn zolang `apt-get update` niet is uitgevoerd. De agent controleert alleen pakketlijsten via apt; **Docker image-updates worden nog niet automatisch vastgesteld of toegepast**.
+
+## Stap 5 — later ChatGPT koppelen via MCP
+
+Je bestaande Homeserver-MCP **v0.4.0 blijft gewoon werken** en is nog altijd alleen-lezen. De nieuwe verbinding wordt apart aangeboden. Het optionele gateway-script ondersteunt de officiële MCP Python SDK v2 met **Streamable HTTP**, met drie tools:
+
+- `homelab_overview`: alle serverstatussen lezen
+- `homelab_activity`: activiteitenlog lezen
+- `homelab_request_maintenance`: alleen een aanvraag ter goedkeuring aanmaken (nooit zelf autoriseren)
+
+**Publiceer poort 8781 niet rechtstreeks op internet.** Configureer eerst een apart HTTPS-hostname of pad in Nginx Proxy Manager, met toegangsbeveiliging die door jouw ChatGPT-connector wordt ondersteund. Gebruik niet zomaar je bestaande `mcp.codepug.nl` endpoint opnieuw; dat wordt voor je huidige read-only MCP gebruikt. Pas daarna start je:
+
+```bash
+sudo docker compose --profile mcp up -d --build
+```
+
+De standaard MCP-URL wordt dan op je LAN op `http://192.168.2.20:8781/mcp` beschikbaar. Om van ChatGPT uit te verbinden heb je een correct beveiligde externe HTTPS-URL en een bijbehorende ChatGPT-app/MCP-koppeling nodig. De daadwerkelijke ChatGPT-connectie kan pas na die configuratie worden getest. Afhankelijk van de eisen van jouw ChatGPT-connector kan OAuth nodig zijn; deze demo-gateway implementeert **zelf geen OAuth**. Zonder passende toegangscontrole niet publiek aansluiten.
+
+## Controle en back-up
+
+```bash
+sudo docker compose ps
+sudo docker compose logs --tail=100 hub
+sudo journalctl -u codepug-agent -f
+python3 -m unittest discover -s tests -v
+```
+
+- `GET /healthz` geeft alleen algemene servicegezondheid terug, zonder gevoelige statusinformatie.
+- Via `GET /api/dashboard` kan alleen een ingelogde beheerder gegevens lezen.
+- De dashboardcontainer draait non-root, heeft geen Linux capabilities en bevat geen Docker-socket.
+- De agent draait op de host als root, omdat APT en Docker herstarts dat vereisen. Houd deze lokale agent klein en beveilig de tokenbestanden (0600).
+- De interne SQLite database bevat audit-events en uitvoerresultaten. Er wordt geen volledige shellgeschiedenis/logdump verzameld. De historie is persistent, maar met v1 nog geen automatische rotatie ingesteld.
+- Stroom valt uit tijdens uitvoering? Een job kan `running` blijven staan. Dat is bewust: er is **geen automatische heruitvoering** van potentieel gevaarlijke opdrachten. Controleer handmatig.
+
+## Huidige status van het project
+
+Het ZIP-pakket is gebouwd en lokaal met Python-tests te controleren. Het is **nog niet geïnstalleerd op EB-UBU-HOME**: de bestaande CodePug Homeserver-MCP exposeert alleen read-only snapshot-tools, geen Docker deployment of SSH. Na installatie van bovenstaande hub en agents kunnen we de echte verbinding met de nieuwe gateway testen en de audit-events live bekijken.
+
+© CodePug — voor privégebruik op je homelab.
+
+### HTTPS en cookies
+
+Zolang je de hub op `http://192.168.2.20:8780` gebruikt, zijn sessies en agenttokens niet versleuteld over de LAN-verbinding. Gebruik dit alleen op een vertrouwd lokaal netwerk. Zet bij gebruik van een HTTPS reverse proxy `COOKIE_SECURE=true` in `.env` en herstart de hub. Publiceer het dashboard of de agent-API nooit zonder een afgeschermde HTTPS-oplossing.
