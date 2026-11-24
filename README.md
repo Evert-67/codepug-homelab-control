@@ -1,2 +1,2 @@
-# -codepug-homelab-control
+# codepug-homelab-control
 homelab controle mcp server
