@@ -17,7 +17,7 @@ NODE = os.environ.get('CP_NODE', platform.node())
 HUB = os.environ.get('CP_HUB', 'http://192.168.2.20:8780').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 UPDATER_ROOT = Path('/var/lib/codepug-updater')
 QUEUE = UPDATER_ROOT / 'job.json'
 try:
@@ -109,6 +109,37 @@ def docker_status():
     return {'containers': out[:150], 'count': len(out), 'truncated': len(out) > 150}
 
 
+def docker_diagnostics(containers):
+    # Fixed field projection: never export environment, commands or health output.
+    fmt = '{{json .State.Health}}\t{{json (index .Config.Labels "com.docker.compose.project")}}\t{{json (index .Config.Labels "com.docker.compose.service")}}\t{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}\t{{json (index .Config.Labels "com.docker.compose.project.config_files")}}\t{{json (index .Config.Labels "com.docker.compose.depends_on")}}\t{{json .NetworkSettings.Networks}}'
+    p = policy()
+    names = [c['name'] for c in containers if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', c['name'])]
+    result = []
+    if not names:
+        return {'containers': [], 'checked_at': int(time.time())}
+    r = proc(['docker','inspect','--type','container','--format',fmt,'--',*names],timeout=20,limit=None)
+    lines = r['output'].splitlines()
+    if not r['ok'] or len(lines) != len(names):
+        return {'error':'Docker-inspect mislukt of onvolledig','containers':[],'checked_at':int(time.time())}
+    for name,line in zip(names,lines):
+        try:
+            health,project,service,path,files,depends,networks = [json.loads(x) for x in line.split('\t')]
+            h = health or {}
+            def bounded(value, maximum=256):
+                return value[:maximum] if isinstance(value, str) else None
+            checks = [{'start':x.get('Start'),'end':x.get('End'),'exit_code':x.get('ExitCode')} for x in h.get('Log', [])[-5:]]
+            result.append({'name':name,'health':{'status':h.get('Status','not_configured'),'failing_streak':h.get('FailingStreak',0),'checks':checks},
+                'compose':{'project':bounded(project),'service':bounded(service),'working_dir':bounded(path, 512) if p.get('allow_compose_paths') is True else None,'config_files':bounded(files, 1024) if p.get('allow_compose_paths') is True else None,'depends_on':bounded(depends, 512)},
+                'networks':sorted(k[:128] for k in (networks or {}).keys())[:16]})
+        except (ValueError,TypeError,AttributeError):
+            return {'error':'Docker-inspect onleesbaar','containers':[],'checked_at':int(time.time())}
+    # Reserve room for legacy inventory and APT details within hub's 450k limit.
+    truncated = len(containers)>=150
+    while len(json.dumps(result, ensure_ascii=False)) > 180000:
+        result.pop(); truncated = True
+    return {'containers':result,'checked_at':int(time.time()),'truncated':truncated}
+
+
 def apt_packages():
     r = proc(['apt', 'list', '--upgradable'], timeout=30, limit=None)
     names = []
@@ -137,6 +168,7 @@ def snapshot(include_packages=True, previous_packages=None):
             'memory': memory(), 'disk': {'total': drive.total, 'free': drive.free},
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
+    data['docker']['diagnostics'] = docker_diagnostics(data['docker'].get('containers', []))
     return data
 
 
@@ -147,7 +179,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_compose_paths','health_log_containers')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -170,6 +202,17 @@ def execute(action, target, current_policy=None):
         result = proc(['docker', 'logs', '--tail', '100', '--timestamps', '--', target], timeout=15)
         result['output'] = redact_logs(result['output'])
         result.pop('stderr', None)
+    elif action == 'docker_health_logs' and SAFE_NAME.fullmatch(target) and isinstance(p.get('health_log_containers'), list) and target in p['health_log_containers']:
+        r = proc(['docker','inspect','--type','container','--format','{{json .State.Health}}','--',target], timeout=10, limit=None)
+        if not r['ok']:
+            return {'ok':False,'summary':'Healthcheck-inspectie mislukt','output':''}
+        try:
+            health = json.loads(r['output']) or {}
+            checks = [{'start':x.get('Start'),'end':x.get('End'),'exit_code':x.get('ExitCode'),
+                       'output':redact_logs(str(x.get('Output','')))[:1000]} for x in health.get('Log', [])[-5:]]
+            return {'ok':True,'summary':'Healthcheck-uitvoer (best effort gefilterd)','output':json.dumps(checks)}
+        except (ValueError,TypeError,AttributeError):
+            return {'ok':False,'summary':'Healthcheckgegevens onleesbaar','output':''}
     elif action == 'apt_simulate':
         result = proc(['apt-get', '-s', 'upgrade'], timeout=120)
     elif action == 'apt_refresh' and p.get('allow_apt_refresh'):
