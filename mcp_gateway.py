@@ -118,6 +118,41 @@ def homelab_request_release(version: str, manifest_sha256: str, reason: str = ''
     """Vraag één releaseplan aan voor vier agents en daarna HOME-hub. Alleen pending; eigenaar keurt goed. Vereist ondertekende GitHub-release en lokale opt-in."""
     return hub('/api/mcp/release-request',{'target':version+'@'+manifest_sha256,'reason':reason})
 
+def diagnostics(node):
+    n = node_data(node)
+    if 'error' in n: return n
+    d = n.get('docker', {}).get('diagnostics')
+    if not d: return {'error':'Agent ondersteunt Docker Diagnostics nog niet','node':node}
+    return {'node':node,'offline':n['offline'],'last_seen':n['last_seen'],**d}
+
+
+@mcp.tool()
+def homelab_docker_health(node: str) -> dict:
+    """Lees gecachete healthstatus, tijdstippen en exitcodes; geen ruwe healthcheck-uitvoer."""
+    d = diagnostics(node)
+    if 'error' not in d:
+        d['containers'] = [{'name':c['name'],**c['health']} for c in d['containers']]
+    return d
+
+
+@mcp.tool()
+def homelab_docker_projects(node: str) -> dict:
+    """Lees Compose-labels; installatiepaden vereisen lokale opt-in."""
+    d = diagnostics(node)
+    if 'error' not in d:
+        d['containers'] = [{'name':c['name'],**c['compose']} for c in d['containers']]
+    return d
+
+
+@mcp.tool()
+def homelab_docker_dependencies(node: str) -> dict:
+    """Lees expliciete Compose-labelrelaties en gedeelde netwerken; netwerk is geen bewezen afhankelijkheid."""
+    d = diagnostics(node)
+    if 'error' not in d:
+        d['containers'] = [{'name':c['name'],'project':c['compose']['project'],'service':c['compose']['service'],'declared_depends_on':c['compose']['depends_on'],'networks':c['networks']} for c in d['containers']]
+    return d
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
