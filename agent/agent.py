@@ -109,6 +109,31 @@ def docker_status():
     return {'containers': out[:150], 'count': len(out), 'truncated': len(out) > 150}
 
 
+def docker_diagnostics(containers):
+    # Fixed field projection: never export environment, commands or health output.
+    fmt = '{{json .State.Health}}\t{{json (index .Config.Labels "com.docker.compose.project")}}\t{{json (index .Config.Labels "com.docker.compose.service")}}\t{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}\t{{json (index .Config.Labels "com.docker.compose.project.config_files")}}\t{{json (index .Config.Labels "com.docker.compose.depends_on")}}\t{{json .NetworkSettings.Networks}}'
+    p = policy()
+    names = [c['name'] for c in containers if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', c['name'])]
+    result = []
+    if not names:
+        return {'containers': [], 'checked_at': int(time.time())}
+    r = proc(['docker','inspect','--type','container','--format',fmt,'--',*names],timeout=20,limit=None)
+    lines = r['output'].splitlines()
+    if not r['ok'] or len(lines) != len(names):
+        return {'error':'Docker-inspect mislukt of onvolledig','containers':[],'checked_at':int(time.time())}
+    for name,line in zip(names,lines):
+        try:
+            health,project,service,path,files,depends,networks = [json.loads(x) for x in line.split('\t')]
+            h = health or {}
+            checks = [{'start':x.get('Start'),'end':x.get('End'),'exit_code':x.get('ExitCode')} for x in h.get('Log', [])[-5:]]
+            result.append({'name':name,'health':{'status':h.get('Status','not_configured'),'failing_streak':h.get('FailingStreak',0),'checks':checks},
+                'compose':{'project':project,'service':service,'working_dir':path if p.get('allow_compose_paths') is True else None,'config_files':files if p.get('allow_compose_paths') is True else None,'depends_on':depends},
+                'networks':sorted((networks or {}).keys())})
+        except (ValueError,TypeError,AttributeError):
+            return {'error':'Docker-inspect onleesbaar','containers':[],'checked_at':int(time.time())}
+    return {'containers':result,'checked_at':int(time.time()),'truncated':len(containers)>=150}
+
+
 def apt_packages():
     r = proc(['apt', 'list', '--upgradable'], timeout=30, limit=None)
     names = []
@@ -137,6 +162,7 @@ def snapshot(include_packages=True, previous_packages=None):
             'memory': memory(), 'disk': {'total': drive.total, 'free': drive.free},
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
+    data['docker']['diagnostics'] = docker_diagnostics(data['docker'].get('containers', []))
     return data
 
 
@@ -147,7 +173,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_compose_paths')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
