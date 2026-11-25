@@ -35,7 +35,7 @@ def homelab_activity() -> dict:
 def homelab_request_maintenance(node: str, action: str, target: str = '', reason: str = '') -> dict:
     """Maak UITSLUITEND een onderhoudsverzoek ter goedkeuring in dashboard.
 
-    Acties: snapshot, apt_simulate, apt_refresh, apt_upgrade, restart_container, docker_logs, docker_image_check, docker_update, service_status, service_restart, network_diagnosis, schedule_reboot (target: minuten 5-120), maintenance_backup. Logs vereisen ook lokale opt-in.
+    Acties: snapshot, apt_simulate, apt_refresh, apt_upgrade, restart_container, docker_logs, docker_health_logs, docker_image_check, docker_update, service_status, service_restart, network_diagnosis, schedule_reboot (target: minuten 5-120), maintenance_backup. Logs vereisen ook lokale opt-in.
     Voor restart_container is de exacte containernaam in target nodig.
     Geen enkele actie wordt direct uitgevoerd. De eigenaar keurt handmatig goed.
     """
@@ -151,6 +151,12 @@ def homelab_docker_dependencies(node: str) -> dict:
     if 'error' not in d:
         d['containers'] = [{'name':c['name'],'project':c['compose']['project'],'service':c['compose']['service'],'declared_depends_on':c['compose']['depends_on'],'networks':c['networks']} for c in d['containers']]
     return d
+
+
+@mcp.tool()
+def homelab_docker_health_logs(node: str, container: str) -> dict:
+    """Vraag healthcheck-uitvoer aan; dashboardgoedkeuring en lokale opt-in vereist."""
+    return hub('/api/mcp/request', {'node':node,'action':'docker_health_logs','target':container,'reason':'Healthcheckdiagnostiek'})
 
 
 if __name__ == '__main__':
