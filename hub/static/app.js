@@ -1,6 +1,6 @@
 'use strict';
 let csrf = '';
-const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot'];
+const targetActions=['restart_container','docker_logs','docker_health_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot'];
 let detailNode='';
 let current = {nodes:{}, jobs:[],events:[]};
 const $ = id => document.getElementById(id);
@@ -25,6 +25,21 @@ function renderInventory(){
   const shown=rows.filter(c=>[c.node,c.name,c.image].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
   $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
 }
+function renderDiagnostics(){
+ const nodes=Object.entries(current.nodes||{});
+ $('diagnostics').innerHTML=nodes.map(([name,n])=>{
+ const d=n.docker?.diagnostics;
+ if(!d||d.error)return '<h3>'+esc(name)+'</h3><p>'+esc(d?.error||'Diagnostiek niet beschikbaar (oudere agent)')+'</p>';
+ const rows=d.containers||[];
+ const mode=$('diagnostic-mode').value;
+ return '<h3>'+esc(name)+'</h3><p class="muted">'+esc(time(d.checked_at))+(n.offline?' · verouderd':'')+(d.truncated?' · onvolledig':'')+'</p><div class="scroll"><table><thead><tr><th>Container</th><th>'+esc(mode==='health'?'Healthcheck':mode==='projects'?'Compose-project / paden':'Relaties')+'</th></tr></thead><tbody>'+rows.map(c=>{
+ const h=c.health||{},p=c.compose||{};
+ const value=mode==='health'?[h.status,'Opeenvolgende fouten: '+(h.failing_streak??'?'),...(h.checks||[]).map(x=>x.end+' · exit '+x.exit_code)].join('\n'):mode==='projects'?[p.project||'Geen projectlabel',p.service||'—',p.working_dir||'Pad niet beschikbaar',p.config_files||'—'].join('\n'):[p.depends_on?'Compose-label: '+p.depends_on:'Geen expliciete relatie bekend','Netwerken (geen bewijs van afhankelijkheid): '+(c.networks||[]).join(', ')].join('\n');
+ return '<tr><td>'+esc(c.name)+'</td><td><pre>'+esc(value)+'</pre></td></tr>';
+ }).join('')+'</tbody></table></div>';
+ }).join('');
+}
+$('diagnostic-mode').addEventListener('change',renderDiagnostics);
 function renderDetail(){
   const n=current.nodes[detailNode]; $('server-detail').classList.toggle('hidden',!n); $('server-cards').classList.toggle('hidden',!!n); if(!n)return;
   $('server-detail').innerHTML=`<a href="#servers">← Alle servers</a><h3>${esc(detailNode)}</h3><p>${esc(n.platform)} · agent ${esc(n.agent_version)} · uptime ${Math.floor((n.uptime_s||0)/86400)} dagen · load ${esc((n.load||[]).join(' / '))}</p><p>RAM beschikbaar ${fmtGB(n.memory?.available)} · opslag vrij ${fmtGB(n.disk?.free)}</p><p>Docker: ${esc(n.docker?.error|| (n.docker?.truncated?'Inventaris begrensd':'Laatste inventaris'))}</p><details><summary>${esc(n.packages?.count??'?')} pakketupdates (cache)</summary><p>${esc(n.packages?.note||'')} · ${time(n.packages?.checked_at)}</p><pre>${esc((n.packages?.details||n.packages?.packages||[]).join('\n'))}</pre></details><button class="ghost" id="detail-docker">Docker bekijken</button>`;
@@ -50,7 +65,7 @@ function render(){
     const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
     return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
   }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
-  renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  renderInventory(); renderDiagnostics(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
   const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
   if(current.nodes[sel]) nodeSelect.value=sel;
   const pending=(current.jobs||[]).filter(j=>j.status==='pending');
