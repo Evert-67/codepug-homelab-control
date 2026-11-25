@@ -2,7 +2,7 @@ name: codepug-homelab
 services:
   hub:
     build: { context: ., dockerfile: Dockerfile }
-    image: codepug-homelab-hub:1.3.0
+    image: codepug-homelab-hub:1.4.0
     restart: unless-stopped
     env_file: .env
     ports:
@@ -19,7 +19,7 @@ services:
   mcp:
     profiles: ['mcp']
     build: { context: ., dockerfile: Dockerfile.mcp }
-    image: codepug-homelab-mcp:1.3.0
+    image: codepug-homelab-mcp:1.4.0
     restart: unless-stopped
     env_file: .env
     environment:
