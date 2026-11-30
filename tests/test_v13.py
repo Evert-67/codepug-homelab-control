@@ -129,7 +129,7 @@ class ReleaseVerification(unittest.TestCase):
             p=Path(t); installed=p/'installed';installed.mkdir();src=p/'src';(src/'agent').mkdir(parents=True);b=p/'backup';b.mkdir()
             for n in ('agent.py','release_protocol.py'):(installed/n).write_text('old');(src/'agent'/n).write_text('new')
             (installed/'VERSION').write_text('1.3.0');(src/'VERSION').write_text(V)
-            with patch.object(updater,'AGENT',installed),patch.object(updater,'ROOT',p),patch.object(updater,'run',side_effect=[None,subprocess.CalledProcessError(1,'restart'),None]):
+            with patch.object(updater,'AGENT',installed),patch.object(updater,'ROOT',p),patch.object(updater,'CONFIG',p/'release.json'),patch.object(updater,'run',side_effect=[None,subprocess.CalledProcessError(1,'restart'),None]):
                 with self.assertRaises(subprocess.CalledProcessError):updater.agent_install(src,V,b)
             self.assertEqual((installed/'VERSION').read_text(),'1.3.0');self.assertEqual((installed/'agent.py').read_text(),'old')
     def test_agent_requires_https_and_optin(self):

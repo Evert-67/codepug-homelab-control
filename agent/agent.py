@@ -17,7 +17,7 @@ NODE = os.environ.get('CP_NODE', platform.node())
 HUB = os.environ.get('CP_HUB', 'http://192.168.2.20:8780').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 UPDATER_ROOT = Path('/var/lib/codepug-updater')
 QUEUE = UPDATER_ROOT / 'job.json'
 try:
@@ -94,6 +94,43 @@ def memory():
         return {}
 
 
+DOCKER_METADATA_FORMAT = (
+    '{{json .Name}}\t{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}'
+    '{{with .Config.Labels}}'
+    '\t{{json (index . "com.docker.compose.project")}}'
+    '\t{{json (index . "com.docker.compose.service")}}'
+    '\t{{json (index . "com.docker.compose.project.working_dir")}}'
+    '\t{{json (index . "com.docker.compose.project.config_files")}}'
+    '\t{{json (index . "com.docker.compose.depends_on")}}'
+    '{{end}}'
+)
+
+
+def docker_metadata(containers):
+    if not containers:
+        return {}
+    names = [container['name'] for container in containers]
+    result = proc(['docker', 'container', 'inspect', '--format', DOCKER_METADATA_FORMAT,
+                   '--', *names], timeout=12, limit=None)
+    metadata = {}
+    for line in result['output'].splitlines():
+        try:
+            name, health, *labels = (json.loads(field) for field in line.split('\t'))
+        except (ValueError, TypeError):
+            continue
+        project, service, directory, config_files, dependencies = labels or [''] * 5
+        details = {'health': health}
+        if project:
+            details['compose'] = {
+                'project': project, 'service': service, 'working_dir': directory,
+                'config_files': [item for item in (config_files or '').split(',') if item],
+                'depends_on': [item.split(':', 1)[0]
+                               for item in (dependencies or '').split(',') if item],
+            }
+        metadata[name.lstrip('/')] = details
+    return metadata
+
+
 def docker_status():
     r = proc(['docker', 'ps', '-a', '--format', '{{json .}}'], timeout=12, limit=None)
     if not r['ok']:
@@ -106,7 +143,11 @@ def docker_status():
                         'state': val.get('State', ''), 'status': val.get('Status', '')})
         except json.JSONDecodeError:
             continue
-    return {'containers': out[:150], 'count': len(out), 'truncated': len(out) > 150}
+    containers = out[:150]
+    metadata = docker_metadata(containers)
+    for container in containers:
+        container.update(metadata.get(container['name'], {}))
+    return {'containers': containers, 'count': len(out), 'truncated': len(out) > 150}
 
 
 def apt_packages():
