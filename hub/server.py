@@ -26,7 +26,7 @@ CONTAINER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 ACTIONS = ('snapshot', 'apt_simulate', 'apt_refresh', 'apt_upgrade', 'restart_container', 'docker_logs', 'docker_image_check', 'docker_update', 'service_status', 'service_restart', 'network_diagnosis', 'schedule_reboot', 'maintenance_backup')
 MCP_TOOLS = ['homelab_overview','homelab_activity','homelab_request_maintenance','homelab_node_details','homelab_docker_list','homelab_update_details','homelab_docker_logs','homelab_health_check','homelab_report_check','homelab_capabilities']
 from .release_protocol import parse_target, version_tuple
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME')
 MCP_TOOLS += ['homelab_release_status','homelab_request_release']
 SESSION_LIFETIME = 8 * 3600
