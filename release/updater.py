@@ -89,7 +89,7 @@ def agent_install(src,version,backup):
     if version_tuple(version)<=version_tuple(old): raise ValueError('Downgrade of herinstallatie geweigerd')
     for name in ('agent.py','release_protocol.py','VERSION'): shutil.copy2(AGENT/name,backup/name)
     for name in ('agent.env','allowlist.json','release.json','release-public.pem'):
-        config=Path('/etc/codepug-agent')/name
+        config=CONFIG.parent/name
         if config.is_file(): shutil.copy2(config,backup/name)
     run(['/usr/bin/python3','-m','py_compile',str(src/'agent/agent.py'),str(src/'agent/release_protocol.py')])
     marker=ROOT/'heartbeat.json'; marker.unlink(missing_ok=True)
