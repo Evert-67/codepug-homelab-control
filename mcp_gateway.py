@@ -55,7 +55,7 @@ def homelab_node_details(node: str) -> dict:
 
 @mcp.tool()
 def homelab_docker_list(node: str) -> dict:
-    """Lees de laatst ontvangen Docker-inventaris; geen hostcommando."""
+    """Lees de laatst ontvangen Docker-inventaris met healthchecks, Compose-paden en Compose-afhankelijkheden."""
     n = node_data(node)
     return n if 'error' in n else {'node': node, 'offline': n['offline'], 'last_seen': n['last_seen'], 'docker': n.get('docker', {})}
 
@@ -87,7 +87,7 @@ def homelab_health_check() -> dict:
         d = n.get('docker', {})
         if d.get('error') or d.get('truncated') or not n.get('agent_version'): warnings.append('Docker-inventaris mogelijk onvolledig')
         for c in d.get('containers', []):
-            if c.get('state') != 'running' or 'unhealthy' in c.get('status', '').lower(): warnings.append(c['name'] + ': ' + c.get('status', 'onbekend'))
+            if c.get('state') != 'running' or (c.get('health') == 'unhealthy' or 'unhealthy' in c.get('status', '').lower()): warnings.append(c['name'] + ': ' + c.get('status', 'onbekend'))
         p = n.get('packages', {})
         if p.get('error'): warnings.append('APT-meting mislukt')
         elif p.get('count'): warnings.append(str(p['count']) + ' gecachete pakketupdates')
