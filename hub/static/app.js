@@ -18,12 +18,21 @@ async function api(path,payload) {
 }
 function error(msg){$('error').textContent=msg;$('error').classList.remove('hidden');setTimeout(()=>$('error').classList.add('hidden'),7000);}
 function metric(label, n){return `<div class="stat"><div class="label">${esc(label)}</div><div class="number">${esc(n)}</div><div class="note">Laatste status van verbonden agents</div></div>`;}
+function dockerComposeDetails(compose){
+  if(!compose) return '—';
+  return `<details><summary>${esc(compose.project)} / ${esc(compose.service)}</summary>
+    <div>Werkmap ${esc(compose.working_dir||'—')}</div>
+    <div>Bestanden ${esc((compose.config_files||[]).join(', ')||'—')}</div>
+    <div>Afhankelijk van ${esc((compose.depends_on||[]).join(', ')||'—')}</div>
+  </details>`;
+}
+
 function renderInventory(){
   const q=$('docker-search').value.toLowerCase(), filter=$('docker-filter').value, sort=$('docker-sort').value;
   const rows=Object.entries(current.nodes||{}).flatMap(([name,n])=>(n.docker?.containers||[]).map(c=>({...c,node:name,offline:n.offline})));
   const issue=c=>c.state!=='running'||/unhealthy/i.test(c.status||'');
-  const shown=rows.filter(c=>[c.node,c.name,c.image].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
-  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
+  const shown=rows.filter(c=>[c.node,c.name,c.image,c.compose?.project,c.compose?.service].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
+  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Healthcheck</th><th>Compose</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td>${esc(c.health??'—')}</td><td>${dockerComposeDetails(c.compose)}</td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function renderDetail(){
   const n=current.nodes[detailNode]; $('server-detail').classList.toggle('hidden',!n); $('server-cards').classList.toggle('hidden',!!n); if(!n)return;
