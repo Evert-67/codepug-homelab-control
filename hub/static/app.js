@@ -34,10 +34,50 @@ function renderAlerts(){
  $('alert-list').innerHTML=alerts.length?alerts.map(a=>`<p>${esc(a)}</p>`).join(''):'Geen acute meldingen in de ontvangen snapshots.';
 }
 function renderCapabilities(){ $('capabilities').innerHTML=`<h3>Hub ${esc(current.version||'onbekend')}</h3><p>Dashboardverbinding actief. Verwachte MCP-catalogus (geen bewijs dat ChatGPT alle tools heeft geladen):</p><ul>${(current.mcp_tools||[]).map(t=>`<li>${esc(t)}</li>`).join('')}</ul><p>Nieuwe acties vereisen lokale opt-in en dashboardgoedkeuring.</p>`; }
-function route(){const raw=location.hash.slice(1)||'overview'; const [page,encoded]=raw.split('/');const valid=['overview','servers','docker','requests','activity','prompts','settings','releases'];const active=valid.includes(page)?page:'overview';try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}for(const id of [...valid,'stats','alerts'])$(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));renderDetail();window.scrollTo(0,0);}
+function legacyRoute(){const raw=location.hash.slice(1)||'overview'; const [page,encoded]=raw.split('/');const valid=['overview','servers','docker','requests','activity','prompts','settings','releases'];const active=valid.includes(page)?page:'overview';try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}for(const id of [...valid,'stats','alerts'])$(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));renderDetail();window.scrollTo(0,0);}
 function renderAudit(){
   $('events').innerHTML=(current.events||[]).filter(e=>JSON.stringify(e).toLowerCase().includes($('audit-search').value.toLowerCase())).map(e=>`<div class="event"><div class="event-icon">${e.kind==='failed'?'!':e.kind==='completed'?'✓':'↳'}</div><div class="event-main"><strong>${esc(e.kind)} ${esc(e.node)}</strong><small>${esc(e.detail)}</small></div><span class="event-time">${time(e.at)}</span></div>`).join('') || '<div class="empty">Nog geen gebeurtenissen.</div>';
 }
+
+function route(){
+  const page=location.hash.slice(1).split('/')[0]||'overview';
+  const active=['requests','settings','releases','activity'].includes(page)?page:'overview';
+  for(const id of ['overview','servers','docker','requests','activity','prompts','settings','releases','stats','alerts']) $(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));
+  detailNode='';renderDetail();
+  document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));
+}
+function checkPrompts(name){
+  const items=Object.entries(current.nodes||{}).filter(([key])=>!name||name===key);
+  const output=[];
+  for(const [key,n] of items){
+    const issues=[];
+    if(n.offline) issues.push('offline heartbeat');
+    if(n.disk?.total&&n.disk.free/n.disk.total<.15)issues.push('onvoldoende vrije schijfruimte');
+    if(n.diagnostics?.expected_mounts?.some(m=>!String(n.diagnostics.mounts||'').split('\n').some(l=>l.split(/\s+/)[0]===m.target)))issues.push('ontbrekende NAS-koppeling');
+    for(const c of n.docker?.containers||[])if(c.state==='restarting'||/unhealthy/i.test(c.status||''))issues.push(c.name+' '+c.status);
+    if(n.packages?.count)issues.push(n.packages.count+' gecachete pakketupdates');
+    output.push('Controleer '+key+' via CodePug Homelab. '+(issues.length?'Onderzoek: '+issues.join('; ')+'. ':'Controleer de algemene gezondheid. ')+'Verifieer actuele metingen, stel veilig onderhoud voor en voer wijzigingen alleen na goedkeuring uit.');
+  }
+  $('simple-prompts').replaceChildren(...output.map(prompt=>{
+    const p=document.createElement('p'), b=document.createElement('button'), a=document.createElement('a');
+    p.textContent=prompt+' ';b.className='ghost';b.textContent='Kopieer prompt';b.onclick=async()=>{try{await navigator.clipboard.writeText(prompt);b.textContent='Gekopieerd';}catch{error('Kopiëren mislukt');}};
+    a.href='https://chatgpt.com/';a.target='_blank';a.rel='noopener noreferrer';a.textContent=' ChatGPT openen';p.append(b,a);return p;
+  }));
+}
+async function requestPower(name,action){
+  try{await api('/api/requests',{node:name,action,target:'5',reason:'Dashboard server power'});location.hash='requests';await refresh();}catch(e){error(e.message);}
+}
+function simpleControls(){
+  const cards=$('server-cards').querySelectorAll('article');
+  Object.keys(current.nodes||{}).forEach((name,i)=>{
+    const card=cards[i];if(!card)return;
+    const row=document.createElement('div');row.className='actions';
+    for(const [label,fn] of [['Controleren',()=>checkPrompts(name)],['Herstarten',()=>requestPower(name,'schedule_reboot')],['Uitschakelen',()=>requestPower(name,'schedule_shutdown')]]){
+      const b=document.createElement('button');b.className='ghost';b.textContent=label;b.onclick=fn;row.append(b);
+    }card.append(row);
+  });
+}
+
 function render(){
   const nodes=Object.entries(current.nodes || {}); const online=nodes.filter(([,n])=>!n.offline);
   const containers=online.flatMap(([,n])=>n.docker?.containers||[]);
@@ -50,7 +90,7 @@ function render(){
     const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
     return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
   }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
-  renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  simpleControls(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
   const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
   if(current.nodes[sel]) nodeSelect.value=sel;
   const pending=(current.jobs||[]).filter(j=>j.status==='pending');
@@ -97,3 +137,5 @@ function renderReleases(){
 }
 $('release-request').addEventListener('click',async()=>{try{await api('/api/releases',{target:$('release-target').value.trim(),reason:'Dashboard releaseplan'});await refresh();}catch(e){error(e.message);}});
 $('release-plans').addEventListener('click',async e=>{const b=e.target.closest('[data-release]');if(!b)return;const r=(current.rollouts||[]).find(x=>x.id===b.dataset.release);if(!r)return;if(b.dataset.choice==='stop'&&!confirm('Stop de uitrol na de eventuele lopende stap?'))return;if(b.dataset.choice==='approve'&&!confirm('Controleer lokaal de ondertekende manifestchecksum. Installeer '+r.target+' op vier agents en de hub?'))return;try{await api('/api/releases/'+r.id+'/'+b.dataset.choice,{});await refresh();}catch(e){error(e.message);}});
+
+$('check-all').addEventListener('click',()=>checkPrompts(''));
