@@ -124,6 +124,16 @@ def apt_packages():
 
 
 
+def network_neighbors():
+    """Passive IPv4 neighbor cache from the designated LAN observer."""
+    if NODE!='EB-UBU-HOME': return []
+    r=proc(['ip','-j','-4','neigh','show'],timeout=5,limit=None)
+    if not r['ok']: return []
+    try:
+        return [{'ip':x.get('dst',''),'mac':x.get('lladdr','')} for x in json.loads(r['output']) if x.get('lladdr') and not set(x.get('state',[])) & {'FAILED','INCOMPLETE'}][:256]
+    except (ValueError,TypeError,AttributeError): return []
+
+
 def diagnostic_snapshot():
     """Bounded, read-only host measurements. No environment or credentials."""
     mounts = proc(['findmnt','-rn','-t','cifs,nfs,nfs4','-o','TARGET,SOURCE,FSTYPE'], timeout=8, limit=12000)
@@ -169,6 +179,7 @@ def snapshot(include_packages=True, previous_packages=None):
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
     data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
+    data['network_neighbors'] = network_neighbors()
     return data
 
 
