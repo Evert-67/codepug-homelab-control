@@ -231,6 +231,7 @@ def decide_plan(ident,choice):
         if not r: raise ValueError('Geen openstaand plan')
         if choice=='approve':
             if active_rollout(c): raise ValueError('Release loopt')
+            if c.execute("SELECT 1 FROM maintenance_plans WHERE node=? AND status='running'",(r['node'],)).fetchone(): raise ValueError('Er loopt al een onderhoudsplan op deze server')
             if profile_for(c,r['node'])=='read' and c.execute("SELECT 1 FROM jobs JOIN maintenance_steps ON jobs.id=maintenance_steps.job_id WHERE plan_id=? AND action NOT IN ("+','.join('?' for _ in READ_ACTIONS)+")",(ident,*READ_ACTIONS)).fetchone(): raise ValueError('Serverprofiel staat geen wijzigingen toe')
             c.execute("UPDATE maintenance_plans SET status='running',approved_at=? WHERE id=?",(now(),ident))
             c.execute("UPDATE jobs SET status='approved',approved_at=? WHERE id=(SELECT job_id FROM maintenance_steps WHERE plan_id=? AND position=0)",(now(),ident))
@@ -510,6 +511,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 if not c.execute("SELECT 1 FROM jobs WHERE node=? AND status='running'",(node,)).fetchone():
                     q="SELECT * FROM jobs WHERE node=? AND status='approved'"
                     if active_rollout(c): q+=" AND action IN ('release_agent','release_hub')"
+                    elif c.execute("SELECT 1 FROM maintenance_plans WHERE node=? AND status='running'",(node,)).fetchone(): q+=" AND id IN (SELECT job_id FROM maintenance_steps JOIN maintenance_plans ON maintenance_steps.plan_id=maintenance_plans.id WHERE maintenance_plans.status='running')"
                     r=c.execute(q+' ORDER BY created_at LIMIT 1',(node,)).fetchone()
                     if r and r['action'].startswith('release_'):
                         plan=c.execute('SELECT r.* FROM rollouts r JOIN rollout_steps s ON s.rollout_id=r.id WHERE s.job_id=?',(r['id'],)).fetchone()
