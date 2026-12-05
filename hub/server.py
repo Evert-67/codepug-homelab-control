@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import os
 import re
@@ -28,7 +29,7 @@ MCP_TOOLS = ['homelab_overview','homelab_activity','homelab_request_maintenance'
 from .release_protocol import parse_target, version_tuple
 VERSION = '1.4.0'
 RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME')
-MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery','homelab_request_disk_diagnosis','homelab_request_cache_cleanup']
+MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery','homelab_request_disk_diagnosis','homelab_request_cache_cleanup','homelab_network_inventory']
 SESSION_LIFETIME = 8 * 3600
 
 
@@ -57,6 +58,17 @@ def db():
 def init_db():
     with db() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY, label TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '',
+            mac TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'unknown',
+            candidate INTEGER NOT NULL DEFAULT 0, ignored INTEGER NOT NULL DEFAULT 0,
+            seen_at INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual'
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS devices_mac ON devices(mac) WHERE mac!='';
+        CREATE TABLE IF NOT EXISTS device_agents (
+            node TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id),
+            role TEXT NOT NULL DEFAULT 'linux'
+        );
         CREATE TABLE IF NOT EXISTS enrolled_agents (
             name TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL
         );
@@ -96,6 +108,42 @@ def event(c, node, kind, detail):
 def registered_names():
     with db() as c:
         return set(TOKEN_MAP) | {r['name'] for r in c.execute('SELECT name FROM enrolled_agents')}
+
+
+def network_devices():
+    with db() as c:
+        result=[]
+        for r in c.execute('SELECT * FROM devices ORDER BY ignored,label'):
+            d=dict(r)
+            d['agents']=[dict(a) for a in c.execute('SELECT node,role FROM device_agents WHERE device_id=?',(d['id'],))]
+            result.append(d)
+        return result
+
+
+def ensure_legacy_devices():
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        for node in TOKEN_MAP:
+            if not c.execute('SELECT 1 FROM device_agents WHERE node=?',(node,)).fetchone():
+                ident=secrets.token_hex(12)
+                c.execute('INSERT INTO devices(id,label,kind,candidate,source) VALUES(?,?,?,?,?)',(ident,node,'linux',1,'registration'))
+                c.execute('INSERT INTO device_agents(node,device_id) VALUES(?,?)',(node,ident))
+        c.commit()
+
+
+def ingest_neighbors(c, observations):
+    # Discovery is inventory only, never automatic enrollment or authorization.
+    if not isinstance(observations,list): return
+    for item in observations[:256]:
+        if not isinstance(item,dict): continue
+        try: ip=ipaddress.IPv4Address(str(item.get('ip','')))
+        except ValueError: continue
+        if ip not in ipaddress.IPv4Network('192.168.2.0/24') or ip in (ipaddress.IPv4Address('192.168.2.0'),ipaddress.IPv4Address('192.168.2.255')): continue
+        mac=str(item.get('mac','')).lower()
+        if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac) or mac=='00:00:00:00:00:00' or int(mac[:2],16)&1: continue
+        c.execute("""INSERT INTO devices(id,label,ip,mac,seen_at,source) VALUES(?,?,?,?,?,'neighbor')
+                     ON CONFLICT(mac) WHERE mac!='' DO UPDATE SET ip=excluded.ip,seen_at=excluded.seen_at""",
+                  (secrets.token_hex(12),str(ip),str(ip),mac,now()))
 
 
 def validate_action(node, action, target):
@@ -228,7 +276,8 @@ def view_state():
         rollouts = rollout_state(c)
     for n in nodes.values():
         n['offline'] = now() - n['last_seen'] > 180
-    return {'generated_at': now(), 'nodes': nodes, 'jobs': jobs, 'events': events,
+    ensure_legacy_devices()
+    return {'generated_at': now(), 'devices':network_devices(), 'nodes': nodes, 'jobs': jobs, 'events': events,
             'rollouts':rollouts, 'actions': list(ACTIONS), 'version':VERSION, 'mcp_tools': MCP_TOOLS}
 
 
@@ -426,6 +475,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     c.execute('INSERT INTO nodes(name,seen_at,snapshot) VALUES(?,?,?) '
                               'ON CONFLICT(name) DO UPDATE SET seen_at=excluded.seen_at,snapshot=excluded.snapshot',
                               (node, now(), serial))
+                    if node=='EB-UBU-HOME':
+                        ingest_neighbors(c,snap.get('network_neighbors',[]))
                     if first:
                         event(c, node, 'connected', 'Agent voor het eerst gezien')
                 return self.send_json({'ok': True})
@@ -476,6 +527,28 @@ class HubHandler(BaseHTTPRequestHandler):
                 return self.send_json({'error': str(e)}, 400)
         if not self.protected_post():
             return
+        if path == '/api/devices/update':
+            ident=str(value.get('id',''))
+            label=str(value.get('label','')).strip()
+            kind=str(value.get('kind','unknown'))
+            if not re.fullmatch(r'[0-9a-f]{24}',ident) or not 1<=len(label)<=100 or kind not in ('unknown','linux','nas','router','switch','windows','other'):
+                return self.send_json({'error':'Ongeldig apparaat'},400)
+            if type(value.get('candidate')) is not bool or type(value.get('ignored')) is not bool:
+                return self.send_json({'error':'Ongeldige selectie'},400)
+            with db() as c:
+                changed=c.execute('UPDATE devices SET label=?,kind=?,candidate=?,ignored=? WHERE id=?',(label,kind,int(value['candidate']),int(value['ignored']),ident)).rowcount
+                if changed: event(c,'','device_update',ident)
+            return self.send_json({'ok':bool(changed)},200 if changed else 404)
+        if path == '/api/devices/link':
+            node=str(value.get('node','')); ident=str(value.get('id','')); role=str(value.get('role','linux'))
+            if node not in registered_names() or role not in ('linux','nas','monitor','service'):
+                return self.send_json({'error':'Ongeldige agent of rol'},400)
+            with db() as c:
+                if not c.execute('SELECT 1 FROM devices WHERE id=?',(ident,)).fetchone():
+                    return self.send_json({'error':'Onbekend apparaat'},404)
+                c.execute('INSERT INTO device_agents(node,device_id,role) VALUES(?,?,?) ON CONFLICT(node) DO UPDATE SET device_id=excluded.device_id,role=excluded.role',(node,ident,role))
+                event(c,node,'device_link',ident)
+            return self.send_json({'ok':True})
         if path == '/api/enroll':
             if os.getenv('COOKIE_SECURE','false').lower()!='true':
                 return self.send_json({'error':'Agentregistratie vereist HTTPS met COOKIE_SECURE=true'},400)
@@ -485,8 +558,17 @@ class HubHandler(BaseHTTPRequestHandler):
             token=secrets.token_urlsafe(36)
             try:
                 with db() as c:
+                    c.execute('BEGIN IMMEDIATE')
                     c.execute('INSERT INTO enrolled_agents VALUES(?,?,?)',(name,hashlib.sha256(token.encode()).hexdigest(),now()))
+                    ident=str(value.get('device_id',''))
+                    role=str(value.get('role','linux'))
+                    if role not in ('linux','nas','monitor','service'): role='linux'
+                    if not ident or not c.execute('SELECT 1 FROM devices WHERE id=?',(ident,)).fetchone():
+                        ident=secrets.token_hex(12)
+                        c.execute('INSERT INTO devices(id,label,kind,candidate,source) VALUES(?,?,?,?,?)',(ident,name,'linux',1,'registration'))
+                    c.execute('INSERT INTO device_agents(node,device_id,role) VALUES(?,?,?)',(name,ident,role))
                     event(c,name,'enroll','Agentregistratie aangemaakt')
+                    c.commit()
             except sqlite3.IntegrityError:
                 return self.send_json({'error':'Server bestaat al'},409)
             return self.send_json({'node':name,'token':token},201)
@@ -536,6 +618,7 @@ def run():
     if not PASSWORD_HASH or not MCP_KEY or not TOKEN_MAP:
         raise SystemExit('Voer eerst bootstrap.py uit; .env mist vereiste waarden.')
     init_db()
+    ensure_legacy_devices()
     server = ThreadingHTTPServer(('0.0.0.0', PORT), HubHandler)
     print('CodePug Homelab Control hub gestart op poort', PORT, flush=True)
     server.serve_forever()
