@@ -156,6 +156,13 @@ def homelab_request_cache_cleanup(node: str, cache: str) -> dict:
         raise ValueError('Unknown cache')
     return hub('/api/mcp/request', {'node':node,'action':'cleanup_'+cache+'_cache','target':'','reason':'Bounded cache cleanup'})
 
+@mcp.tool()
+def homelab_network_inventory() -> dict:
+    """Read discovered devices and linked agents. Discovery does not authorize management."""
+    state=hub('/api/mcp/status')
+    return {'devices':state.get('devices',[]),'generated_at':state.get('generated_at')}
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
