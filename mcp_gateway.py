@@ -8,7 +8,7 @@ HUB_INTERNAL = os.environ.get('HUB_INTERNAL', 'http://hub:8780').rstrip('/')
 MCP_BRIDGE_KEY = os.environ['MCP_BRIDGE_KEY']
 
 mcp = MCPServer('CodePug Homelab Control',
-                instructions='Lees de servers. Onderhoudsverzoeken worden ALTIJD eerst ter goedkeuring aangeboden in het webdashboard. Je hebt geen goedkeuringstool.')
+                instructions='Lees de servers. Serverprofielen bepalen welke acties vooraf toegestaan zijn. Andere wijzigingen vereisen dashboardgoedkeuring. Je hebt geen goedkeuringstool.')
 
 
 def hub(path, data=None):
@@ -33,11 +33,11 @@ def homelab_activity() -> dict:
 
 @mcp.tool()
 def homelab_request_maintenance(node: str, action: str, target: str = '', reason: str = '') -> dict:
-    """Maak UITSLUITEND een onderhoudsverzoek ter goedkeuring in dashboard.
+    """Maak een onderhoudsverzoek; het serverprofiel bepaalt of een dashboardgoedkeuring vereist is.
 
     Acties: snapshot, apt_simulate, apt_refresh, apt_upgrade, restart_container, docker_logs, docker_image_check, docker_update, service_status, service_restart, network_diagnosis, schedule_reboot (target: minuten 5-120), maintenance_backup. Logs vereisen ook lokale opt-in.
     Voor restart_container is de exacte containernaam in target nodig.
-    Geen enkele actie wordt direct uitgevoerd. De eigenaar keurt handmatig goed.
+    Controleer de teruggegeven status. Niet vooraf toegestane acties vereisen goedkeuring.
     """
     return hub('/api/mcp/request', {'node':node,'action':action,'target':target,'reason':reason})
 
@@ -161,6 +161,12 @@ def homelab_network_inventory() -> dict:
     """Read discovered devices and linked agents. Discovery does not authorize management."""
     state=hub('/api/mcp/status')
     return {'devices':state.get('devices',[]),'generated_at':state.get('generated_at')}
+
+
+@mcp.tool()
+def homelab_request_plan(node: str, steps: list[dict], reason: str = '') -> dict:
+    """Submit 1-12 ordered actions on one server for a single owner approval. Stops on failure. Each step has action and target. No approval tool."""
+    return hub('/api/mcp/plan', {'node':node,'steps':steps,'reason':reason})
 
 
 if __name__ == '__main__':
