@@ -84,11 +84,13 @@ class HubIntegration(unittest.TestCase):
         self.call('/api/requests',{'node':'EB-UBU-HOME','action':'snapshot'},expected=403)
 
     def test_02_mcp_request_needs_human_approval(self):
-        job=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'snapshot'},self.headers_mcp(),201)
+        self.login()
+        self.post_owner('/api/profiles',{'node':'EB-UBU-HOME','profile':'standard'})
+        job=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'apt_upgrade'},self.headers_mcp(),201)
         self.assertEqual(job['status'],'pending')
         waiting=self.call('/api/agent/next',headers=self.headers_agent())
         self.assertIsNone(waiting['job'])
-        self.call('/api/requests/'+job['id']+'/approve',{},self.headers_mcp(),401)
+        self.call('/api/requests/'+job['id']+'/approve',{},self.headers_mcp(),403)
         self.login()
         self.post_owner('/api/requests/'+job['id']+'/approve',{})
         claimed=self.call('/api/agent/next',headers=self.headers_agent())
@@ -111,6 +113,7 @@ class HubIntegration(unittest.TestCase):
         self.login()
         self.post_owner('/api/requests',{'node':'EB-UBU-HOME','action':'shell','target':'rm -rf /'},400)
         self.post_owner('/api/requests',{'node':'nonexistent','action':'snapshot','target':''},400)
+        self.post_owner('/api/profiles',{'node':'EB-UBU-HOME','profile':'standard'})
         requested=self.post_owner('/api/requests',{'node':'EB-UBU-HOME','action':'apt_upgrade'},201)
         self.post_owner('/api/requests/'+requested['id']+'/deny',{})
         self.assertEqual(next(r for r in self.call('/api/dashboard')['jobs']
@@ -125,8 +128,7 @@ class HubIntegration(unittest.TestCase):
 
     def test_06_duplicate_completion_blocked(self):
         requested=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'apt_simulate'},self.headers_mcp(),201)
-        self.login()
-        self.post_owner('/api/requests/'+requested['id']+'/approve',{})
+        self.assertEqual(requested['status'],'approved')
         self.call('/api/agent/next',headers=self.headers_agent())
         b={'node':'EB-UBU-HOME','id':requested['id'],'ok':True,'result':{'summary':'ok'}}
         self.call('/api/agent/result',b,self.headers_agent())
