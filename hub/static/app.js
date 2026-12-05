@@ -139,3 +139,15 @@ $('release-request').addEventListener('click',async()=>{try{await api('/api/rele
 $('release-plans').addEventListener('click',async e=>{const b=e.target.closest('[data-release]');if(!b)return;const r=(current.rollouts||[]).find(x=>x.id===b.dataset.release);if(!r)return;if(b.dataset.choice==='stop'&&!confirm('Stop de uitrol na de eventuele lopende stap?'))return;if(b.dataset.choice==='approve'&&!confirm('Controleer lokaal de ondertekende manifestchecksum. Installeer '+r.target+' op vier agents en de hub?'))return;try{await api('/api/releases/'+r.id+'/'+b.dataset.choice,{});await refresh();}catch(e){error(e.message);}});
 
 $('check-all').addEventListener('click',()=>checkPrompts(''));
+
+$('enroll-agent').addEventListener('click',async()=>{
+  const b=$('enroll-agent');b.disabled=true;
+  try{
+    if(location.protocol!=='https:')throw new Error('Gebruik het HTTPS-dashboard voor registratie');
+    const r=await api('/api/enroll',{node:$('enroll-node').value.trim()});
+    const config='CP_NODE='+r.node+'\nCP_HUB='+location.origin+'\nCP_TOKEN='+r.token+'\nCP_INTERVAL=30\nCP_POLICY=/etc/codepug-agent/allowlist.json\n';
+    const url=URL.createObjectURL(new Blob([config],{type:'text/plain'}));
+    const a=document.createElement('a');a.href=url;a.download=r.node+'.env';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    $('enroll-node').value='';await refresh();
+  }catch(e){error(e.message);}finally{b.disabled=false;}
+});
