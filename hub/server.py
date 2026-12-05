@@ -57,6 +57,9 @@ def db():
 def init_db():
     with db() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS enrolled_agents (
+            name TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS nodes (
             name TEXT PRIMARY KEY, seen_at INTEGER NOT NULL, snapshot TEXT NOT NULL
         );
@@ -90,8 +93,13 @@ def event(c, node, kind, detail):
               (now(), node, kind, str(detail)[:600]))
 
 
+def registered_names():
+    with db() as c:
+        return set(TOKEN_MAP) | {r['name'] for r in c.execute('SELECT name FROM enrolled_agents')}
+
+
 def validate_action(node, action, target):
-    if node not in TOKEN_MAP:
+    if node not in registered_names():
         raise ValueError('Onbekende server')
     if action not in ACTIONS:
         raise ValueError('Actie niet toegestaan')
@@ -213,7 +221,7 @@ def view_state():
         c.execute('BEGIN IMMEDIATE');expire_rollouts(c);c.commit()
         nodes = {r['name']: {**json.loads(r['snapshot']), 'last_seen': r['seen_at']}
                  for r in c.execute('SELECT * FROM nodes')}
-        for name in TOKEN_MAP:
+        for name in registered_names():
             nodes.setdefault(name, {'hostname': name, 'last_seen': 0, 'offline': True})
         jobs = [dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 60')]
         events = [dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 80')]
@@ -297,9 +305,14 @@ class HubHandler(BaseHTTPRequestHandler):
         node = self.headers.get('X-Node', '')
         auth = self.headers.get('Authorization', '')
         token = TOKEN_MAP.get(node, '')
-        if not token or not auth.startswith('Bearer '):
+        if not auth.startswith('Bearer ') or len(auth)>256:
             return None
-        return node if hmac.compare_digest(auth[7:], token) else None
+        if token:
+            return node if hmac.compare_digest(auth[7:], token) else None
+        with db() as c:
+            row=c.execute('SELECT token_hash FROM enrolled_agents WHERE name=?',(node,)).fetchone()
+        digest=hashlib.sha256(auth[7:].encode()).hexdigest()
+        return node if row and hmac.compare_digest(row['token_hash'],digest) else None
 
     def is_mcp(self):
         key = self.headers.get('X-MCP-Key', '')
@@ -463,6 +476,20 @@ class HubHandler(BaseHTTPRequestHandler):
                 return self.send_json({'error': str(e)}, 400)
         if not self.protected_post():
             return
+        if path == '/api/enroll':
+            if os.getenv('COOKIE_SECURE','false').lower()!='true':
+                return self.send_json({'error':'Agentregistratie vereist HTTPS met COOKIE_SECURE=true'},400)
+            name=str(value.get('node',''))
+            if not NODE_RE.fullmatch(name) or name in TOKEN_MAP:
+                return self.send_json({'error':'Ongeldige of bestaande servernaam'},400)
+            token=secrets.token_urlsafe(36)
+            try:
+                with db() as c:
+                    c.execute('INSERT INTO enrolled_agents VALUES(?,?,?)',(name,hashlib.sha256(token.encode()).hexdigest(),now()))
+                    event(c,name,'enroll','Agentregistratie aangemaakt')
+            except sqlite3.IntegrityError:
+                return self.send_json({'error':'Server bestaat al'},409)
+            return self.send_json({'node':name,'token':token},201)
         if path == '/api/releases':
             try: return self.send_json({'id':request_rollout(str(value.get('target','')),value.get('reason',''))},201)
             except ValueError as e: return self.send_json({'error':str(e)},400)
