@@ -90,7 +90,7 @@ function render(){
     const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
     return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
   }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
-  simpleControls(); renderNetwork(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  simpleControls(); renderProfiles(); renderPlans(); renderNetwork(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
   const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
   if(current.nodes[sel]) nodeSelect.value=sel;
   const pending=(current.jobs||[]).filter(j=>j.status==='pending');
@@ -177,4 +177,31 @@ function renderNetwork(){
    return card;
  });
  $('network-devices').replaceChildren(...rows);
+}
+
+function renderProfiles(){
+ const root=$('server-profiles');
+ root.replaceChildren(...Object.entries(current.nodes||{}).map(([name,n])=>{
+  const row=document.createElement('p'),label=document.createElement('strong'),sel=document.createElement('select'),save=document.createElement('button');
+  label.textContent=name+' ';for(const [v,t] of [['read','Alleen uitlezen'],['standard','Standaard beheer'],['extended','Uitgebreid beheer']])sel.add(new Option(t,v));
+  sel.value=current.profiles?.[name]||'read';save.textContent='Opslaan';save.className='ghost';
+  save.onclick=async()=>{if(!confirm('Beheerprofiel aanpassen voor '+name+'? Dit bepaalt welke opdrachten zonder extra goedkeuring mogen starten.'))return;try{await api('/api/profiles',{node:name,profile:sel.value});await refresh();}catch(e){error(e.message);}};
+  row.append(label,sel,save);return row;
+ }));
+}
+function renderPlans(){
+ const root=$('maintenance-plans');
+ root.replaceChildren(...(current.plans||[]).map(plan=>{
+  const card=document.createElement('div');card.className='panel';
+  const heading=document.createElement('h4');heading.textContent=plan.node+' · '+plan.status;
+  const reason=document.createElement('p');reason.textContent=plan.reason;
+  const steps=document.createElement('ol');
+  for(const step of plan.steps||[]){const li=document.createElement('li');li.textContent=step.action+' '+step.target+' — '+step.status;steps.append(li);}
+  card.append(heading,reason,steps);
+  if(plan.status==='pending')for(const [choice,label] of [['approve','Plan goedkeuren'],['deny','Weigeren']]){
+    const b=document.createElement('button');b.className='ghost';b.textContent=label;
+    b.onclick=async()=>{if(choice==='approve'&&!confirm('Alle getoonde stappen in dit plan toestaan?'))return;try{await api('/api/plans/'+plan.id+'/'+choice,{});await refresh();}catch(e){error(e.message);}};
+    card.append(b);
+  }return card;
+ }));
 }
