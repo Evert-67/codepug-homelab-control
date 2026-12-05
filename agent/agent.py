@@ -17,7 +17,7 @@ NODE = os.environ.get('CP_NODE', platform.node())
 HUB = os.environ.get('CP_HUB', 'http://192.168.2.20:8780').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 UPDATER_ROOT = Path('/var/lib/codepug-updater')
 QUEUE = UPDATER_ROOT / 'job.json'
 try:
@@ -123,6 +123,37 @@ def apt_packages():
             'error': '' if r['ok'] else r.get('stderr') or r['output'][-250:]}
 
 
+
+def diagnostic_snapshot():
+    """Bounded, read-only host measurements. No environment or credentials."""
+    mounts = proc(['findmnt','-rn','-t','cifs,nfs,nfs4','-o','TARGET,SOURCE,FSTYPE'], timeout=8, limit=12000)
+    expected = []
+    try:
+        for line in Path('/etc/fstab').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and not line.lstrip().startswith('#') and fields[2] in ('cifs','nfs','nfs4'):
+                expected.append({'source':fields[0], 'target':fields[1], 'type':fields[2]})
+    except OSError:
+        pass
+    inventory = []
+    for c in docker_status().get('containers', [])[:40]:
+        name = c['name']
+        if not SAFE_NAME.fullmatch(name):
+            continue
+        r = proc(['docker','inspect','--format','{{json .Mounts}}','--',name],timeout=5,limit=None)
+        try:
+            if r['ok']:
+                inventory.append({'name':name,'mounts':[{k:m.get(k) for k in ('Source','Destination','Type','RW')} for m in json.loads(r['output'])]})
+        except (ValueError,TypeError):
+            pass
+    usage = []
+    for path in ('/opt/sabnzbd/complete','/mnt/nas/Downloads','/opt/arr/config-lidarr/MediaCover','/var/lib/docker/containers'):
+        if Path(path).is_dir():
+            r = proc(['du','-sxB1','--',path], timeout=10)
+            usage.append({'path':path,'ok':r['ok'],'output':r['output'][:1000]})
+    return {'measured_at':int(time.time()),'mounts':mounts['output'],'expected_mounts':expected,'docker_mounts':inventory,'disk_usage':usage}
+
+
 def snapshot(include_packages=True, previous_packages=None):
     drive = shutil.disk_usage('/')
     try:
@@ -137,6 +168,7 @@ def snapshot(include_packages=True, previous_packages=None):
             'memory': memory(), 'disk': {'total': drive.total, 'free': drive.free},
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
+    data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
     return data
 
 
@@ -282,6 +314,7 @@ def main():
     if not TOKEN or not NODE or not (HUB.startswith('https://') or HUB.startswith('http://')):
         raise SystemExit('CP_NODE, CP_HUB en CP_TOKEN zijn verplicht')
     packages = None
+    diagnostics = None
     next_heartbeat = 0
     next_apt = 0
     while True:
@@ -291,6 +324,8 @@ def main():
                 do_apt = t >= next_apt
                 snap = snapshot(do_apt, packages)
                 packages = snap['packages']
+                if do_apt: diagnostics = snap.get('diagnostics', {})
+                else: snap['diagnostics'] = diagnostics or {}
                 if do_apt:
                     next_apt = t + 900
                 call('/api/agent/heartbeat', {'snapshot': snap})
