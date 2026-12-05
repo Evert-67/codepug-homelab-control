@@ -144,6 +144,18 @@ def homelab_request_mount_recovery(node: str) -> dict:
     return hub('/api/mcp/request', {'node':node,'action':'mount_recovery','target':'','reason':'Recover configured NAS shares without deleting local files'})
 
 
+@mcp.tool()
+def homelab_request_disk_diagnosis(node: str) -> dict:
+    """Request a fresh, bounded storage diagnostic; result in overview jobs."""
+    return hub('/api/mcp/request', {'node':node,'action':'disk_diagnosis','target':'','reason':'Fresh storage diagnosis'})
+
+@mcp.tool()
+def homelab_request_cache_cleanup(node: str, cache: str) -> dict:
+    """Request cleanup of apt package cache or Lidarr artwork only. Owner approval required; Lidarr must be stopped before its cleanup."""
+    if cache not in ('apt','lidarr'):
+        raise ValueError('Unknown cache')
+    return hub('/api/mcp/request', {'node':node,'action':'cleanup_'+cache+'_cache','target':'','reason':'Bounded cache cleanup'})
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
