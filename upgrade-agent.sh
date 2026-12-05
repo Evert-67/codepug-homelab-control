@@ -19,4 +19,4 @@ if ! systemctl restart codepug-agent || ! systemctl is-active --quiet codepug-ag
   cp -a "$backup/agent.py" /opt/codepug-agent/agent.py; systemctl restart codepug-agent; exit 1
 fi
 systemctl enable --now codepug-updater.timer
-printf 'Agent 1.3.0; configuratie behouden. Back-up: %s\n' "$backup"
+printf 'Agent 1.4.0; configuratie behouden. Back-up: %s\n' "$backup"
