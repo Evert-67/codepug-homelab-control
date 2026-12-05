@@ -31,6 +31,11 @@ VERSION = '1.4.0'
 RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME')
 MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery','homelab_request_disk_diagnosis','homelab_request_cache_cleanup','homelab_network_inventory']
 SESSION_LIFETIME = 8 * 3600
+READ_ACTIONS = frozenset(('snapshot','disk_diagnosis','apt_simulate','service_status','network_diagnosis','docker_logs','docker_image_check'))
+STANDARD_ACTIONS = READ_ACTIONS | {'start_container','stop_container','restart_container','mount_recovery','cleanup_apt_cache','cleanup_lidarr_cache'}
+EXTENDED_ACTIONS = STANDARD_ACTIONS | {'apt_refresh','apt_upgrade','docker_update','schedule_reboot'}
+PROFILES = {'read':READ_ACTIONS,'standard':STANDARD_ACTIONS,'extended':EXTENDED_ACTIONS}
+MCP_TOOLS += ['homelab_request_plan']
 
 
 def now():
@@ -58,6 +63,18 @@ def db():
 def init_db():
     with db() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS node_profiles (
+            node TEXT PRIMARY KEY, profile TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS maintenance_plans (
+            id TEXT PRIMARY KEY, node TEXT NOT NULL, reason TEXT NOT NULL,
+            status TEXT NOT NULL, created_at INTEGER NOT NULL, approved_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS maintenance_steps (
+            plan_id TEXT NOT NULL, position INTEGER NOT NULL, job_id TEXT NOT NULL UNIQUE,
+            PRIMARY KEY(plan_id,position)
+        );
+        CREATE TABLE IF NOT EXISTS profile_jobs (job_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS devices (
             id TEXT PRIMARY KEY, label TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '',
             mac TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'unknown',
@@ -161,15 +178,88 @@ def validate_action(node, action, target):
         raise ValueError('Deze actie heeft geen doelparameter')
 
 
+def profile_for(c,node):
+    r=c.execute('SELECT profile FROM node_profiles WHERE node=?',(node,)).fetchone()
+    return r['profile'] if r and r['profile'] in PROFILES else 'read'
+
+
+def job_status(jid):
+    with db() as c:
+        return c.execute('SELECT status FROM jobs WHERE id=?',(jid,)).fetchone()['status']
+
+
 def request_job(node, action, target, reason, actor):
     validate_action(node, action, target)
     job_id = secrets.token_hex(12)
     with db() as c:
-        c.execute('INSERT INTO jobs(id,node,action,target,reason,created_by,status,created_at) '
-                  'VALUES(?,?,?,?,?,?,?,?)',
-                  (job_id, node, action, target, str(reason)[:300], actor, 'pending', now()))
-        event(c, node, 'requested', f'{action} {target} ({actor})')
+        c.execute('BEGIN IMMEDIATE')
+        profile=profile_for(c,node)
+        status='approved' if action in PROFILES[profile] else 'pending'
+        if profile=='read' and action not in READ_ACTIONS: raise ValueError('Serverprofiel staat geen wijzigingen toe')
+        c.execute('INSERT INTO jobs(id,node,action,target,reason,created_by,status,created_at,approved_at) VALUES(?,?,?,?,?,?,?,?,?)', (job_id,node,action,target,str(reason)[:300],actor,status,now(),now() if status=='approved' else None))
+        if status=='approved': c.execute('INSERT INTO profile_jobs VALUES(?)',(job_id,))
+        event(c, node, 'requested', f'{action} {target} ({actor}; {status})')
+        c.commit()
     return job_id
+
+
+
+def request_plan(node,steps,reason):
+    if not isinstance(steps,list) or not 1<=len(steps)<=12: raise ValueError('Plan: 1-12 stappen')
+    clean=[]
+    for step in steps:
+        if not isinstance(step,dict): raise ValueError('Ongeldige stap')
+        action=str(step.get('action',''));target=str(step.get('target',''))
+        validate_action(node,action,target);clean.append((action,target))
+    ident=secrets.token_hex(12)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if profile_for(c,node)=='read' and any(a not in READ_ACTIONS for a,t in clean): raise ValueError('Serverprofiel staat geen wijzigingen toe')
+        c.execute('INSERT INTO maintenance_plans VALUES(?,?,?,?,?,?)',(ident,node,str(reason)[:300],'pending',now(),None))
+        for pos,(action,target) in enumerate(clean):
+            jid=secrets.token_hex(12)
+            c.execute('INSERT INTO jobs(id,node,action,target,reason,created_by,status,created_at) VALUES(?,?,?,?,?,?,?,?)',(jid,node,action,target,str(reason)[:300],'maintenance-plan','plan_waiting',now()))
+            c.execute('INSERT INTO maintenance_steps VALUES(?,?,?)',(ident,pos,jid))
+        event(c,node,'plan_requested',ident);c.commit()
+    return ident
+
+
+def decide_plan(ident,choice):
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        r=c.execute("SELECT * FROM maintenance_plans WHERE id=? AND status='pending'",(ident,)).fetchone()
+        if not r: raise ValueError('Geen openstaand plan')
+        if choice=='approve':
+            if active_rollout(c): raise ValueError('Release loopt')
+            if profile_for(c,r['node'])=='read' and c.execute("SELECT 1 FROM jobs JOIN maintenance_steps ON jobs.id=maintenance_steps.job_id WHERE plan_id=? AND action NOT IN ("+','.join('?' for _ in READ_ACTIONS)+")",(ident,*READ_ACTIONS)).fetchone(): raise ValueError('Serverprofiel staat geen wijzigingen toe')
+            c.execute("UPDATE maintenance_plans SET status='running',approved_at=? WHERE id=?",(now(),ident))
+            c.execute("UPDATE jobs SET status='approved',approved_at=? WHERE id=(SELECT job_id FROM maintenance_steps WHERE plan_id=? AND position=0)",(now(),ident))
+        else:
+            c.execute("UPDATE maintenance_plans SET status='denied' WHERE id=?",(ident,))
+            c.execute("UPDATE jobs SET status='denied' WHERE id IN (SELECT job_id FROM maintenance_steps WHERE plan_id=?)",(ident,))
+        event(c,r['node'],'plan_'+choice,ident);c.commit()
+
+
+def finish_plan_step(c,jid,ok):
+    step=c.execute('SELECT * FROM maintenance_steps WHERE job_id=?',(jid,)).fetchone()
+    if not step: return
+    ident=step['plan_id']
+    if not ok:
+        c.execute("UPDATE jobs SET status='cancelled' WHERE status='plan_waiting' AND id IN (SELECT job_id FROM maintenance_steps WHERE plan_id=?)",(ident,))
+        c.execute("UPDATE maintenance_plans SET status='failed' WHERE id=?",(ident,))
+        return
+    nxt=c.execute('SELECT job_id FROM maintenance_steps WHERE plan_id=? AND position=?',(ident,step['position']+1)).fetchone()
+    if nxt:
+        c.execute("UPDATE jobs SET status='approved',approved_at=? WHERE id=? AND status='plan_waiting'",(now(),nxt['job_id']))
+    else: c.execute("UPDATE maintenance_plans SET status='completed' WHERE id=?",(ident,))
+
+
+def plans_state(c):
+    result=[]
+    for row in c.execute('SELECT * FROM maintenance_plans ORDER BY created_at DESC LIMIT 30'):
+        p=dict(row);p['steps']=[dict(x) for x in c.execute('SELECT jobs.* FROM jobs JOIN maintenance_steps ON jobs.id=maintenance_steps.job_id WHERE plan_id=? ORDER BY position',(p['id'],))]
+        result.append(p)
+    return result
 
 
 def active_rollout(c):
@@ -274,11 +364,13 @@ def view_state():
         jobs = [dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 60')]
         events = [dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 80')]
         rollouts = rollout_state(c)
+        plans = plans_state(c)
+        profiles = {name:profile_for(c,name) for name in nodes}
     for n in nodes.values():
         n['offline'] = now() - n['last_seen'] > 180
     ensure_legacy_devices()
     return {'generated_at': now(), 'devices':network_devices(), 'nodes': nodes, 'jobs': jobs, 'events': events,
-            'rollouts':rollouts, 'actions': list(ACTIONS), 'version':VERSION, 'mcp_tools': MCP_TOOLS}
+            'rollouts':rollouts, 'plans':plans, 'profiles':profiles, 'actions': list(ACTIONS), 'version':VERSION, 'mcp_tools': MCP_TOOLS}
 
 
 def verify_password(candidate):
@@ -423,6 +515,12 @@ class HubHandler(BaseHTTPRequestHandler):
                         plan=c.execute('SELECT r.* FROM rollouts r JOIN rollout_steps s ON s.rollout_id=r.id WHERE s.job_id=?',(r['id'],)).fetchone()
                         if not plan or plan['status']!='running' or now()-plan['approved_at']>=7200:
                             c.execute("UPDATE jobs SET status='failed',finished_at=? WHERE id=?",(now(),r['id']));finish_release_step(c,r['id'],False);r=None
+                if r and not r['action'].startswith('release_'):
+                    profile=profile_for(c,node)
+                    automatic=c.execute('SELECT 1 FROM profile_jobs WHERE job_id=?',(r['id'],)).fetchone()
+                    if (profile=='read' and r['action'] not in READ_ACTIONS) or (automatic and r['action'] not in PROFILES[profile]):
+                        c.execute("UPDATE jobs SET status='cancelled',finished_at=? WHERE id=?",(now(),r['id']))
+                        finish_plan_step(c,r['id'],False);r=None
                 if r:
                     c.execute('UPDATE jobs SET status=?, started_at=? WHERE id=? AND status=?',
                               ('running', now(), r['id'], 'approved'))
@@ -497,6 +595,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     if updated:
                         event(c, node, status, str(value.get('result', {}).get('summary', ''))[:300])
                         finish_release_step(c,job_id,status=='completed')
+                        finish_plan_step(c,job_id,status=='completed')
                     c.commit()
                 return self.send_json({'ok': bool(updated)}, 200 if updated else 409)
             return self.send_json({'error': 'Niet gevonden'}, 404)
@@ -515,18 +614,33 @@ class HubHandler(BaseHTTPRequestHandler):
             with db() as c:
                 event(c, '', 'mcp_report', report)
             return self.send_json({'ok': True}, 201)
+        if path == '/api/mcp/plan':
+            if not self.is_mcp(): return self.send_json({'error':'Geen toegang'},403)
+            try: return self.send_json({'id':request_plan(str(value.get('node','')),value.get('steps'),value.get('reason','')),'status':'pending'},201)
+            except ValueError as e: return self.send_json({'error':str(e)},400)
         if path == '/api/mcp/request':
             if not self.is_mcp():
                 return self.send_json({'error': 'Geen toegang'}, 403)
             try:
                 job = request_job(str(value.get('node', '')), str(value.get('action', '')),
                                   str(value.get('target', '')), str(value.get('reason', '')), 'ChatGPT/MCP')
-                return self.send_json({'id': job, 'status': 'pending',
-                                       'note': 'Goedkeuring uitsluitend via het dashboard'}, 201)
+                return self.send_json({'id': job, 'status': job_status(job),
+                                       'note': 'Serverprofiel bepaalt of goedkeuring nodig is'}, 201)
             except ValueError as e:
                 return self.send_json({'error': str(e)}, 400)
         if not self.protected_post():
             return
+        if path == '/api/profiles':
+            node=str(value.get('node','')); profile=str(value.get('profile',''))
+            if node not in registered_names() or profile not in PROFILES: return self.send_json({'error':'Ongeldig profiel'},400)
+            with db() as c:
+                c.execute('INSERT INTO node_profiles VALUES(?,?) ON CONFLICT(node) DO UPDATE SET profile=excluded.profile',(node,profile))
+                event(c,node,'profile_changed',profile)
+            return self.send_json({'ok':True})
+        pm=re.fullmatch(r'/api/plans/([0-9a-f]{24})/(approve|deny)',path)
+        if pm:
+            try: decide_plan(*pm.groups());return self.send_json({'ok':True})
+            except ValueError as e: return self.send_json({'error':str(e)},409)
         if path == '/api/devices/update':
             ident=str(value.get('id',''))
             label=str(value.get('label','')).strip()
@@ -594,7 +708,7 @@ class HubHandler(BaseHTTPRequestHandler):
             try:
                 job = request_job(str(value.get('node', '')), str(value.get('action', '')),
                                   str(value.get('target', '')), str(value.get('reason', '')), 'dashboard')
-                return self.send_json({'id': job, 'status': 'pending'}, 201)
+                return self.send_json({'id': job, 'status': job_status(job)}, 201)
             except ValueError as e:
                 return self.send_json({'error': str(e)}, 400)
         m = re.fullmatch(r'/api/requests/([0-9a-f]{24})/(approve|deny)', path)
