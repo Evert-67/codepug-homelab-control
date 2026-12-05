@@ -148,6 +148,41 @@ class HubIntegration(unittest.TestCase):
         self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'snapshot'},expected=403)
 
 
+    def test_09_profile_permissions(self):
+        node='EB-UBU-HOME'
+        self.login()
+        self.post_owner('/api/profiles',{'node':node,'profile':'read'})
+        self.call('/api/mcp/request',{'node':node,'action':'apt_upgrade'},self.headers_mcp(),400)
+        self.call('/api/profiles',{'node':node,'profile':'extended'},self.headers_mcp(),403)
+        self.post_owner('/api/profiles',{'node':node,'profile':'standard'})
+        j=self.call('/api/mcp/request',{'node':node,'action':'restart_container','target':'example'},self.headers_mcp(),201)
+        self.assertEqual(j['status'],'approved')
+        self.post_owner('/api/profiles',{'node':node,'profile':'read'})
+        self.assertIsNone(self.call('/api/agent/next',headers=self.headers_agent())['job'])
+        self.assertEqual(next(x for x in self.call('/api/dashboard')['jobs'] if x['id']==j['id'])['status'],'cancelled')
+
+    def test_10_plan_sequential_failure(self):
+        node='EB-UBU-HOME'
+        self.login()
+        self.post_owner('/api/profiles',{'node':node,'profile':'standard'})
+        p=self.call('/api/mcp/plan',{'node':node,'steps':[{'action':'disk_diagnosis'},{'action':'apt_upgrade'},{'action':'snapshot'}]},self.headers_mcp(),201)
+        self.assertEqual(p['status'],'pending')
+        self.assertIsNone(self.call('/api/agent/next',headers=self.headers_agent())['job'])
+        self.call('/api/plans/'+p['id']+'/approve',{},self.headers_mcp(),403)
+        self.post_owner('/api/plans/'+p['id']+'/approve',{})
+        j=self.call('/api/agent/next',headers=self.headers_agent())['job']
+        self.assertEqual(j['action'],'disk_diagnosis')
+        self.assertIsNone(self.call('/api/agent/next',headers=self.headers_agent())['job'])
+        self.call('/api/agent/result',{'node':node,'id':j['id'],'ok':True,'result':{}},self.headers_agent())
+        j=self.call('/api/agent/next',headers=self.headers_agent())['job']
+        self.assertEqual(j['action'],'apt_upgrade')
+        self.call('/api/agent/result',{'node':node,'id':j['id'],'ok':False,'result':{}},self.headers_agent())
+        self.assertIsNone(self.call('/api/agent/next',headers=self.headers_agent())['job'])
+        plan=next(x for x in self.call('/api/dashboard')['plans'] if x['id']==p['id'])
+        self.assertEqual(plan['status'],'failed')
+        self.assertEqual([x['status'] for x in plan['steps']],['completed','failed','cancelled'])
+
+
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
         rows = [json.dumps({'Names': 'container'+str(i), 'Image': 'x'*100, 'State':'running', 'Status':'Up'}) for i in range(60)]
