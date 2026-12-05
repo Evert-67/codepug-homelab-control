@@ -118,6 +118,32 @@ def homelab_request_release(version: str, manifest_sha256: str, reason: str = ''
     """Vraag één releaseplan aan voor vier agents en daarna HOME-hub. Alleen pending; eigenaar keurt goed. Vereist ondertekende GitHub-release en lokale opt-in."""
     return hub('/api/mcp/release-request',{'target':version+'@'+manifest_sha256,'reason':reason})
 
+
+@mcp.tool()
+def homelab_storage_diagnostics(node: str) -> dict:
+    """Read cached NAS mounts, Docker volume mappings and measured disk usage. No host modifications."""
+    n = node_data(node)
+    if 'error' in n:
+        return n
+    return {'node':node,'offline':n.get('offline'),'last_seen':n.get('last_seen'),
+            'disk':n.get('disk',{}),'diagnostics':n.get('diagnostics',{}),
+            'note':'Cached measurements; missing diagnostics require a compatible agent.'}
+
+
+@mcp.tool()
+def homelab_request_container_power(node: str, container: str, operation: str) -> dict:
+    """Request start or stop of one container; owner approval required."""
+    if operation not in ('start','stop'):
+        raise ValueError('Only start or stop')
+    return hub('/api/mcp/request', {'node':node,'action':operation+'_container','target':container,'reason':'Container power control'})
+
+
+@mcp.tool()
+def homelab_request_mount_recovery(node: str) -> dict:
+    """Request recovery of configured NAS mounts; owner approval required."""
+    return hub('/api/mcp/request', {'node':node,'action':'mount_recovery','target':'','reason':'Recover configured NAS shares without deleting local files'})
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
