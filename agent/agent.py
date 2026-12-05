@@ -179,7 +179,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -220,7 +220,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -255,6 +255,31 @@ def maintenance_backup(p, extra=()):
 def extra_execute(action, target, p):
     deny = {'ok':False,'summary':'Geblokkeerd door lokale agent-allowlist','output':''}
     valid = bool(SAFE_NAME.fullmatch(target))
+
+    if action in ('start_container','stop_container') and valid and target in (p.get('restart_containers') or []):
+        result = proc(['docker', 'start' if action=='start_container' else 'stop', '--', target],timeout=90)
+        return {'ok':result['ok'],'summary':action+' '+target,'output':redact_logs(result['output'])}
+    if action == 'schedule_shutdown' and re.fullmatch(r'[0-9]{1,3}',target) and 5 <= int(target) <= 120 and p.get('allow_reboot') is True:
+        return proc(['shutdown','-h','+'+target,'CodePug approved shutdown'],timeout=15)
+    if action == 'mount_recovery' and not target and p.get('allow_mount_recovery') is True:
+        # Never hide local files or mount arbitrary paths requested remotely.
+        mounts = []
+        for line in Path('/etc/fstab').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[2]=='cifs' and fields[1] in ('/mnt/nas/media','/mnt/mp3') and fields[0].startswith('//192.168.2.8/'):
+                mounts.append(fields[1])
+        if not mounts: return deny
+        for path in mounts:
+            check = proc(['findmnt','-rn','-M',path,'-t','cifs'],timeout=5)
+            if check['ok']: continue
+            if os.path.ismount(path): return deny
+            root = Path(path)
+            if root.resolve()!=root or not root.is_dir(): return deny
+            if any(not x.is_dir() or x.is_symlink() for x in root.rglob('*')):
+                return {'ok':False,'summary':'Local files exist; mount recovery stopped','output':path}
+            result = proc(['mount','--',path],timeout=40)
+            if not result['ok']: return {'ok':False,'summary':'Mount failed','output':redact_logs(result['output'])}
+        return {'ok':True,'summary':'Configured NAS mounts restored; container bind mounts may need restart','output':str(mounts)}
     if action == 'maintenance_backup' and not target:
         return maintenance_backup(p)
     if action == 'network_diagnosis' and not target and p.get('allow_network_diagnosis') is True:
