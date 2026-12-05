@@ -41,8 +41,8 @@ function renderAudit(){
 
 function route(){
   const page=location.hash.slice(1).split('/')[0]||'overview';
-  const active=['requests','settings','releases','activity'].includes(page)?page:'overview';
-  for(const id of ['overview','servers','docker','requests','activity','prompts','settings','releases','stats','alerts']) $(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));
+  const active=['requests','settings','releases','activity','network'].includes(page)?page:'overview';
+  for(const id of ['overview','servers','docker','requests','activity','prompts','settings','releases','stats','alerts','network']) $(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));
   detailNode='';renderDetail();
   document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));
 }
@@ -90,7 +90,7 @@ function render(){
     const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
     return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
   }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
-  simpleControls(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  simpleControls(); renderNetwork(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
   const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
   if(current.nodes[sel]) nodeSelect.value=sel;
   const pending=(current.jobs||[]).filter(j=>j.status==='pending');
@@ -144,10 +144,37 @@ $('enroll-agent').addEventListener('click',async()=>{
   const b=$('enroll-agent');b.disabled=true;
   try{
     if(location.protocol!=='https:')throw new Error('Gebruik het HTTPS-dashboard voor registratie');
-    const r=await api('/api/enroll',{node:$('enroll-node').value.trim()});
+    const r=await api('/api/enroll',{node:$('enroll-node').value.trim(),device_id:$('enroll-device').value,role:$('enroll-role').value});
     const config='CP_NODE='+r.node+'\nCP_HUB='+location.origin+'\nCP_TOKEN='+r.token+'\nCP_INTERVAL=30\nCP_POLICY=/etc/codepug-agent/allowlist.json\n';
     const url=URL.createObjectURL(new Blob([config],{type:'text/plain'}));
     const a=document.createElement('a');a.href=url;a.download=r.node+'.env';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     $('enroll-node').value='';await refresh();
   }catch(e){error(e.message);}finally{b.disabled=false;}
 });
+
+function renderNetwork(){
+ const devices=current.devices||[];
+ const select=$('enroll-device'),selected=select.value;
+ select.replaceChildren(new Option('Nieuw apparaat',''),...devices.filter(d=>!d.ignored).map(d=>new Option(d.label,d.id)));
+ if([...select.options].some(o=>o.value===selected))select.value=selected;
+ const rows=devices.map(d=>{
+   const card=document.createElement('article');card.className='panel';
+   const heading=document.createElement('h3');heading.textContent=d.label;
+   const info=document.createElement('p');info.textContent=[d.ip,d.mac,d.seen_at?'Gezien '+time(d.seen_at):'Geen netwerkmeting',d.source].filter(Boolean).join(' · ');
+   const agents=document.createElement('p');agents.textContent='Agents: '+((d.agents||[]).map(a=>a.node+' ('+a.role+')').join(', ')||'Geen');
+   const name=document.createElement('input');name.value=d.label;name.maxLength=100;name.setAttribute('aria-label','Apparaatnaam');
+   const kind=document.createElement('select');for(const k of ['unknown','linux','nas','router','switch','windows','other'])kind.add(new Option(k,k));kind.value=d.kind;
+   const candidate=document.createElement('input');candidate.type='checkbox';candidate.checked=!!d.candidate;
+   const ignored=document.createElement('input');ignored.type='checkbox';ignored.checked=!!d.ignored;
+   const cLabel=document.createElement('label');cLabel.append(candidate,' Geschikt voor agent ');
+   const iLabel=document.createElement('label');iLabel.append(ignored,' Negeren ');
+   const save=document.createElement('button');save.className='ghost';save.textContent='Opslaan';
+   save.onclick=async()=>{try{await api('/api/devices/update',{id:d.id,label:name.value,kind:kind.value,candidate:candidate.checked,ignored:ignored.checked});await refresh();}catch(e){error(e.message);}};
+   const link=document.createElement('select');link.add(new Option('Bestaande agent koppelen',''));for(const node of Object.keys(current.nodes||{}))link.add(new Option(node,node));
+   const role=document.createElement('select');for(const k of ['linux','nas','monitor','service'])role.add(new Option(k,k));
+   const attach=document.createElement('button');attach.className='ghost';attach.textContent='Koppelen';attach.onclick=async()=>{if(!link.value)return;try{await api('/api/devices/link',{id:d.id,node:link.value,role:role.value});await refresh();}catch(e){error(e.message);}};
+   card.append(heading,info,agents,name,kind,cLabel,iLabel,save,document.createElement('hr'),link,role,attach);
+   return card;
+ });
+ $('network-devices').replaceChildren(...rows);
+}
