@@ -74,7 +74,7 @@ class ReleaseAPI(unittest.TestCase):
         with hub.db() as c:c.execute('UPDATE rollouts SET approved_at=?',(hub.now()-7300,))
         self.assertIsNone(self.poll(NODES[1]));self.assertEqual(self.state()['status'],'failed')
     def test_no_parallel_maintenance(self):
-        rid=self.proposal();self.login();j=self.owner('/api/requests',{'node':NODES[0],'action':'snapshot'},201)['id']
+        rid=self.proposal();self.login();self.owner('/api/profiles',{'node':NODES[0],'profile':'standard'});j=self.owner('/api/requests',{'node':NODES[0],'action':'apt_upgrade'},201)['id']
         self.owner('/api/releases/'+rid+'/approve');self.owner('/api/requests/'+j+'/approve',expected=409)
     def test_denial(self):
         rid=self.proposal();self.login();self.owner('/api/releases/'+rid+'/deny');self.assertEqual(self.state()['status'],'denied')
