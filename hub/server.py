@@ -23,12 +23,12 @@ TOKEN_MAP = json.loads(os.getenv('NODE_TOKENS_JSON', '{}'))
 PORT = int(os.getenv('PORT', '8780'))
 NODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$')
 CONTAINER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
-ACTIONS = ('start_container', 'stop_container', 'mount_recovery', 'schedule_shutdown', 'snapshot', 'apt_simulate', 'apt_refresh', 'apt_upgrade', 'restart_container', 'docker_logs', 'docker_image_check', 'docker_update', 'service_status', 'service_restart', 'network_diagnosis', 'schedule_reboot', 'maintenance_backup')
+ACTIONS = ('disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container', 'stop_container', 'mount_recovery', 'schedule_shutdown', 'snapshot', 'apt_simulate', 'apt_refresh', 'apt_upgrade', 'restart_container', 'docker_logs', 'docker_image_check', 'docker_update', 'service_status', 'service_restart', 'network_diagnosis', 'schedule_reboot', 'maintenance_backup')
 MCP_TOOLS = ['homelab_overview','homelab_activity','homelab_request_maintenance','homelab_node_details','homelab_docker_list','homelab_update_details','homelab_docker_logs','homelab_health_check','homelab_report_check','homelab_capabilities']
 from .release_protocol import parse_target, version_tuple
 VERSION = '1.4.0'
 RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME')
-MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery']
+MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery','homelab_request_disk_diagnosis','homelab_request_cache_cleanup']
 SESSION_LIFETIME = 8 * 3600
 
 
