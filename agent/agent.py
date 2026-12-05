@@ -179,7 +179,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -220,7 +220,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -255,6 +255,27 @@ def maintenance_backup(p, extra=()):
 def extra_execute(action, target, p):
     deny = {'ok':False,'summary':'Geblokkeerd door lokale agent-allowlist','output':''}
     valid = bool(SAFE_NAME.fullmatch(target))
+
+
+    if action == 'disk_diagnosis' and not target:
+        return {'ok':True,'summary':'Storage diagnostic snapshot','diagnostics':diagnostic_snapshot()}
+    if action == 'cleanup_apt_cache' and not target and p.get('allow_apt_refresh') is True:
+        before=shutil.disk_usage('/').free
+        result=proc(['apt-get','clean'],timeout=60)
+        return {'ok':result['ok'],'summary':'APT package cache cleanup','output':redact_logs(result['output']),'bytes_recovered':shutil.disk_usage('/').free-before}
+    if action == 'cleanup_lidarr_cache' and not target and p.get('allow_lidarr_cache_cleanup') is True:
+        root=Path('/opt/arr/config-lidarr/MediaCover')
+        if root.resolve()!=root or not root.is_dir() or os.path.ismount(root):
+            return deny
+        if proc(['docker','inspect','--format','{{.State.Running}}','--','lidarr'],timeout=10)['output'].strip()!='false':
+            return {'ok':False,'summary':'Stop Lidarr first; cache not modified','output':''}
+        if any(x.is_symlink() or os.path.ismount(x) for x in root.rglob('*')):
+            return deny
+        before=shutil.disk_usage('/').free
+        for child in root.iterdir():
+            if child.is_dir(): shutil.rmtree(child)
+            elif child.is_file(): child.unlink()
+        return {'ok':True,'summary':'Lidarr artwork cache removed; database and backups unchanged','bytes_recovered':shutil.disk_usage('/').free-before}
 
     if action in ('start_container','stop_container') and valid and target in (p.get('restart_containers') or []):
         result = proc(['docker', 'start' if action=='start_container' else 'stop', '--', target],timeout=90)
