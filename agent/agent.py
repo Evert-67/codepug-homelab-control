@@ -10,6 +10,7 @@ import time
 import tempfile
 import stat
 import heapq
+import hashlib
 import socket
 import ipaddress
 from pathlib import Path
@@ -258,7 +259,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets','file_transfer_roots')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -299,7 +300,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('wake_on_lan','file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('file_copy','wake_on_lan','file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -400,11 +401,97 @@ def file_inventory(target):
             'directories':[{'relative_path':p,'bytes':n} for p,n in sorted(directories.items(),key=lambda x:x[1],reverse=True)[:30]]}
 
 
+def transfer_path(path,p,role):
+    """Only locally configured roots on the expected mounted filesystem."""
+    if not isinstance(path,str) or len(path)>1024 or any(ord(x)<32 for x in path):
+        raise ValueError('Invalid path')
+    q=Path(path)
+    if not q.is_absolute() or str(q)!=path or '..' in q.parts or private_path(path) or q.resolve()!=q:
+        raise ValueError('Protected or noncanonical path')
+    roots=p.get('file_transfer_roots')
+    if not isinstance(roots,list): raise ValueError('No transfer roots')
+    for cfg in roots:
+        if not isinstance(cfg,dict) or cfg.get(role) is not True: continue
+        base=Path(str(cfg.get('path','')))
+        mount=Path(str(cfg.get('mount','')))
+        if not base.is_absolute() or not mount.is_absolute() or base==Path('/') or base.resolve()!=base or mount.resolve()!=mount: continue
+        if not q.is_relative_to(base) or q==base or not base.is_relative_to(mount): continue
+        if not os.path.ismount(mount): continue
+        expected=cfg.get('source')
+        actual=proc(['findmnt','-rn','-M',str(mount),'-o','SOURCE'],timeout=5)
+        if not isinstance(expected,str) or not expected or not actual['ok'] or actual['output'].strip()!=expected: continue
+        if q.parent.stat().st_dev!=base.stat().st_dev or base.stat().st_dev!=mount.stat().st_dev: continue
+        return q
+    raise ValueError('Path or expected mount not locally authorized')
+
+
+def copy_verified(target,p):
+    """Copy one regular file, verify both copies, publish without replacement.
+    Never delete or rename the source. Never execute a shell.
+    """
+    temp=None; parentfd=None; sourcefd=None
+    started=time.monotonic()
+    try:
+        spec=json.loads(target)
+        if not isinstance(spec,dict) or set(spec)!={'source','destination'}: raise ValueError('Invalid copy request')
+        src=transfer_path(spec['source'],p,'read')
+        dst=transfer_path(spec['destination'],p,'write')
+        if src==dst: raise ValueError('Identical paths')
+        sourcefd=os.open(src,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        initial=os.fstat(sourcefd)
+        if not stat.S_ISREG(initial.st_mode): raise ValueError('Only regular files')
+        parentfd=os.open(dst.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        if os.fstatvfs(parentfd).f_bavail*os.fstatvfs(parentfd).f_frsize<initial.st_size+16*1024*1024:
+            raise ValueError('Insufficient destination space')
+        try: os.stat(dst.name,dir_fd=parentfd,follow_symlinks=False)
+        except FileNotFoundError: pass
+        else: raise ValueError('Destination already exists')
+        temp='.codepug-copy-'+os.urandom(16).hex()
+        outfd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=parentfd)
+        def digest_stream(stream,output=None):
+            h=hashlib.sha256(); size=0
+            while True:
+                if time.monotonic()-started>300: raise ValueError('Copy verification time limit')
+                block=stream.read(1024*1024)
+                if not block: break
+                size+=len(block)
+                if size>initial.st_size: raise ValueError('Source size changed')
+                h.update(block)
+                if output is not None: output.write(block)
+            return size,h.hexdigest()
+        with os.fdopen(outfd,'wb') as output, os.fdopen(os.dup(sourcefd),'rb') as source:
+            copied=digest_stream(source,output)
+            output.flush();os.fsync(output.fileno())
+        with os.fdopen(os.open(temp,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parentfd),'rb') as check:
+            verified=digest_stream(check)
+        os.lseek(sourcefd,0,os.SEEK_SET)
+        with os.fdopen(os.dup(sourcefd),'rb') as source: rechecked=digest_stream(source)
+        end=os.fstat(sourcefd)
+        if copied!=verified or copied!=rechecked or copied[0]!=initial.st_size or (initial.st_size,initial.st_mtime_ns,initial.st_ctime_ns)!=(end.st_size,end.st_mtime_ns,end.st_ctime_ns):
+            raise ValueError('Verification failed or source modified')
+        # Hard-link publication is atomic and refuses an existing destination.
+        # Filesystems without this primitive fail closed.
+        os.link(temp,dst.name,src_dir_fd=parentfd,dst_dir_fd=parentfd,follow_symlinks=False)
+        os.unlink(temp,dir_fd=parentfd);temp=None
+        os.fsync(parentfd)
+        return {'ok':True,'summary':'Verified copy created; original retained','bytes':copied[0],'sha256':copied[1]}
+    except (OSError,ValueError,TypeError,KeyError):
+        return {'ok':False,'summary':'Copy refused or failed; original retained; check destination before retry'}
+    finally:
+        if temp is not None and parentfd is not None:
+            try: os.unlink(temp,dir_fd=parentfd)
+            except OSError: pass
+        for fd in (sourcefd,parentfd):
+            if fd is not None: os.close(fd)
+
+
 def extra_execute(action, target, p):
     deny = {'ok':False,'summary':'Geblokkeerd door lokale agent-allowlist','output':''}
     valid = bool(SAFE_NAME.fullmatch(target))
 
 
+    if action == 'file_copy':
+        return copy_verified(target,p)
     if action == 'wake_on_lan':
         return wake_device(target,p)
     if action == 'file_inventory':
