@@ -183,6 +183,21 @@ class HubIntegration(unittest.TestCase):
         self.assertEqual([x['status'] for x in plan['steps']],['completed','failed','cancelled'])
 
 
+    def test_11_installer_payload_and_https(self):
+        for name,content in hub.INSTALLER_FILES.items():
+            self.assertEqual((Path(__file__).resolve().parents[1]/name).read_text(),content,name)
+        with self.assertRaises(ValueError):
+            hub.enrollment_installer('NEW','secret','http://example.test')
+        with self.assertRaises(ValueError):
+            hub.enrollment_installer('NEW','secret','https://example.test/path')
+        script=hub.enrollment_installer('NEW','secret','https://example.test')
+        namespace={'__name__':'installer_test'}
+        exec(compile(script,'installer.py','exec'),namespace)
+        self.assertIn('CP_NODE=NEW\n',namespace['CONFIG'])
+        self.assertIn('CP_TOKEN=secret\n',namespace['CONFIG'])
+        self.assertEqual(namespace['FILES']['VERSION'].strip(),hub.VERSION)
+
+
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
         rows = [json.dumps({'Names': 'container'+str(i), 'Image': 'x'*100, 'State':'running', 'Status':'Up'}) for i in range(60)]
