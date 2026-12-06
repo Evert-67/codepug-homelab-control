@@ -3,7 +3,7 @@
 **Status:** development candidate; release assets are unsigned until the owner signs the manifest. Do not deploy unsigned assets as a trusted release.
 
 ## 1.4 capabilities
-- Docker health status, Compose project/service, configured paths and dependency labels (where available; read-only).
+- Docker health status, Compose project/service, configured paths (local opt-in: docker_compose_paths), network membership and dependency labels (where available; read-only).
 - Actual agent snapshot requests from the dashboard, per server or for all online agents.
 - Per-agent management profiles (read, standard, extended) and approved sequential plans.
 - Personal Linux/systemd enrollment installer; existing installations are refused.

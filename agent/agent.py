@@ -99,10 +99,12 @@ def memory():
 
 
 def docker_status():
-    compose_keys = ('project','service','project.working_dir','project.config_files','depends_on')
+    compose_keys = ('project','service','depends_on')
+    if policy().get('docker_compose_paths') is True:
+        compose_keys += ('project.working_dir','project.config_files')
     # Query specific labels individually: Docker's comma-separated Labels field
     # is ambiguous when a dependency or config-file label contains commas.
-    fields = ['"'+key+'":{{json .'+key+'}}' for key in ('Names','Image','State','Status')]
+    fields = ['"'+key+'":{{json .'+key+'}}' for key in ('Names','Image','State','Status','Networks')]
     fields += ['"'+key+'":{{json (.Label "com.docker.compose.'+key+'")}}' for key in compose_keys]
     r = proc(['docker', 'ps', '-a', '--format', '{'+','.join(fields)+'}'], timeout=12, limit=None)
     if not r['ok']:
@@ -117,6 +119,7 @@ def docker_status():
             out.append({'name': val.get('Names', ''), 'image': val.get('Image', ''),
                         'state': val.get('State', ''), 'status': status,
                         'health': health[1].removeprefix('health: ') if health else 'unknown',
+                        'networks': str(val.get('Networks') or '').split(',')[:32] if val.get('Networks') else [],
                         'compose': {key: labels[key] for key in ('project','service','project.working_dir','project.config_files','depends_on') if key in labels}})
         except json.JSONDecodeError:
             continue
@@ -269,7 +272,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets','file_transfer_roots')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets','file_transfer_roots','docker_compose_paths')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
