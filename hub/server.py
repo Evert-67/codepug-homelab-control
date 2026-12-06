@@ -28,7 +28,15 @@ ACTIONS = ('file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr
 MCP_TOOLS = ['homelab_overview','homelab_activity','homelab_request_maintenance','homelab_node_details','homelab_docker_list','homelab_update_details','homelab_docker_logs','homelab_health_check','homelab_report_check','homelab_capabilities']
 from .release_protocol import parse_target, version_tuple
 VERSION = '1.4.0'
-RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME')
+RELEASE_NODES = ('EB-UBU-MEDIA','EB-UBU-ARR','EB-RASP1','EB-UBU-HOME') # legacy migration order only
+
+def release_members(c):
+    host=os.getenv('HUB_AGENT_NODE','EB-UBU-HOME')
+    known=set(TOKEN_MAP) | {r['name'] for r in c.execute('SELECT name FROM enrolled_agents')}
+    if host not in known: raise ValueError('Configureer HUB_AGENT_NODE als geregistreerde agent')
+    # Preserve legacy order where applicable; append newly registered agents before hub.
+    legacy=[n for n in RELEASE_NODES if n in known and n!=host]
+    return legacy+sorted(known-set(legacy)-{host})+[host],host
 MCP_TOOLS += ['homelab_release_status','homelab_request_release','homelab_storage_diagnostics','homelab_request_container_power','homelab_request_mount_recovery','homelab_request_disk_diagnosis','homelab_request_cache_cleanup','homelab_network_inventory']
 SESSION_LIFETIME = 8 * 3600
 READ_ACTIONS = frozenset(('file_inventory','snapshot','disk_diagnosis','apt_simulate','service_status','network_diagnosis','docker_logs','docker_image_check'))
@@ -311,28 +319,31 @@ def stop_rollout(rid):
         event(c,'','release_stop',rid+'; lopende stap wordt niet onderbroken');c.commit()
 
 
-def release_preflight(c, target):
+def release_preflight(c, target, members=None):
     v,_=parse_target(target)
     if os.getenv('COOKIE_SECURE','false').lower()!='true': raise ValueError('Release vereist HTTPS-dashboard met COOKIE_SECURE=true')
     expire_rollouts(c)
-    if set(TOKEN_MAP)!=set(RELEASE_NODES): raise ValueError('Precies de vier bekende servers vereist')
+    nodes,host=release_members(c)
+    if members is not None and members != [(n,'release_agent') for n in nodes]+[(host,'release_hub')]:
+        raise ValueError('Agentregistratie gewijzigd; maak een nieuw releasevoorstel')
     if active_rollout(c) or c.execute("SELECT 1 FROM jobs WHERE status IN ('approved','running')").fetchone(): raise ValueError('Eerst lopend/goedgekeurd onderhoud afronden')
     if version_tuple(v)<=version_tuple(VERSION): raise ValueError('Release moet nieuwer zijn dan de hub')
-    for n in RELEASE_NODES:
+    for n in nodes:
         r=c.execute('SELECT seen_at,snapshot FROM nodes WHERE name=?',(n,)).fetchone()
         if not r or now()-r['seen_at']>180: raise ValueError(n+': offline of verouderde heartbeat')
         snap=json.loads(r['snapshot'])
         if snap.get('updater_ready') is not True: raise ValueError(n+': updater niet gereed')
         if version_tuple(v)<=version_tuple(snap.get('agent_version','')): raise ValueError(n+': geen hogere versie')
+    return nodes,host
 
 
 def request_rollout(target,reason):
     with db() as c:
-        c.execute('BEGIN IMMEDIATE'); release_preflight(c,target)
+        c.execute('BEGIN IMMEDIATE'); nodes,host=release_preflight(c,target)
         if c.execute("SELECT 1 FROM rollouts WHERE status='pending'").fetchone(): raise ValueError('Er wacht al een releasevoorstel')
         rid=secrets.token_hex(12)
         c.execute('INSERT INTO rollouts VALUES(?,?,?,?,?,?)',(rid,target,'pending',now(),None,str(reason)[:300]))
-        for pos,(node,action) in enumerate([(n,'release_agent') for n in RELEASE_NODES]+[('EB-UBU-HOME','release_hub')]):
+        for pos,(node,action) in enumerate([(n,'release_agent') for n in nodes]+[(host,'release_hub')]):
             jid=secrets.token_hex(12)
             c.execute('INSERT INTO jobs(id,node,action,target,reason,created_by,status,created_at) VALUES(?,?,?,?,?,?,?,?)',(jid,node,action,target,'Release '+rid,'release-plan','release_waiting',now()))
             c.execute('INSERT INTO rollout_steps VALUES(?,?,?)',(rid,pos,jid))
@@ -346,7 +357,8 @@ def decide_rollout(rid,choice):
         r=c.execute("SELECT * FROM rollouts WHERE id=? AND status='pending'",(rid,)).fetchone()
         if not r: raise ValueError('Geen openstaand releasevoorstel')
         if choice=='approve':
-            release_preflight(c,r['target'])
+            members=[(j['node'],j['action']) for j in c.execute('SELECT j.node,j.action FROM rollout_steps s JOIN jobs j ON s.job_id=j.id WHERE s.rollout_id=? ORDER BY s.position',(rid,))]
+            release_preflight(c,r['target'],members)
             c.execute("UPDATE rollouts SET status='running',approved_at=? WHERE id=?",(now(),rid))
             c.execute("UPDATE jobs SET status='approved',approved_at=? WHERE id=(SELECT job_id FROM rollout_steps WHERE rollout_id=? AND position=0)",(now(),rid))
         else:
