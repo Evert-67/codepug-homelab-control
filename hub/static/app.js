@@ -144,10 +144,9 @@ $('enroll-agent').addEventListener('click',async()=>{
   const b=$('enroll-agent');b.disabled=true;
   try{
     if(location.protocol!=='https:')throw new Error('Gebruik het HTTPS-dashboard voor registratie');
-    const r=await api('/api/enroll',{node:$('enroll-node').value.trim(),device_id:$('enroll-device').value,role:$('enroll-role').value});
-    const config='CP_NODE='+r.node+'\nCP_HUB='+location.origin+'\nCP_TOKEN='+r.token+'\nCP_INTERVAL=30\nCP_POLICY=/etc/codepug-agent/allowlist.json\n';
-    const url=URL.createObjectURL(new Blob([config],{type:'text/plain'}));
-    const a=document.createElement('a');a.href=url;a.download=r.node+'.env';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    const r=await api('/api/enroll',{node:$('enroll-node').value.trim(),device_id:$('enroll-device').value,role:$('enroll-role').value,origin:location.origin});
+    const url=URL.createObjectURL(new Blob([r.installer],{type:'text/x-python'}));
+    const a=document.createElement('a');a.href=url;a.download='install-'+r.node+'.py';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     $('enroll-node').value='';await refresh();
   }catch(e){error(e.message);}finally{b.disabled=false;}
 });
