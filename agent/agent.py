@@ -295,6 +295,18 @@ def execute(action, target, current_policy=None):
         result = proc(['docker', 'logs', '--tail', '100', '--timestamps', '--', target], timeout=15)
         result['output'] = redact_logs(result['output'])
         result.pop('stderr', None)
+    elif action == 'docker_health_logs' and SAFE_NAME.fullmatch(target) and target in p.get('log_containers', []):
+        result = proc(['docker','inspect','--format','{{json .State.Health}}','--',target], timeout=15, limit=None)
+        if result['ok']:
+            try:
+                health = json.loads(result['output'])
+                entries = (health or {}).get('Log', [])[-5:]
+                result['output'] = json.dumps([{'Start':e.get('Start'), 'End':e.get('End'), 'ExitCode':e.get('ExitCode'), 'Output':redact_logs(str(e.get('Output','')))[:1000]} for e in entries], ensure_ascii=False)
+            except (ValueError, TypeError, AttributeError):
+                result = {'ok':False,'output':'Ongeldige healthcheck-uitvoer'}
+        else:
+            result['output'] = 'Docker healthcheck kon niet worden gelezen'
+        result.pop('stderr',None)
     elif action == 'apt_simulate':
         result = proc(['apt-get', '-s', 'upgrade'], timeout=120)
     elif action == 'apt_refresh' and p.get('allow_apt_refresh'):

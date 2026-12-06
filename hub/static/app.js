@@ -1,6 +1,6 @@
 'use strict';
 let csrf = '';
-const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot','file_inventory','start_container','stop_container','schedule_shutdown'];
+const targetActions=['restart_container','docker_logs','docker_health_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot','file_inventory','start_container','stop_container','schedule_shutdown'];
 let detailNode='';
 let current = {nodes:{}, jobs:[],events:[]};
 const $ = id => document.getElementById(id);

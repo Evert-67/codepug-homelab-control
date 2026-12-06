@@ -3,6 +3,7 @@
 **Status:** development candidate; release assets are unsigned until the owner signs the manifest. Do not deploy unsigned assets as a trusted release.
 
 ## 1.4 capabilities
+- Approved Docker healthcheck log retrieval (maximum five entries; existing local container-log rights apply, best-effort redaction).
 - Docker health status, Compose project/service, configured paths (local opt-in: docker_compose_paths), network membership and dependency labels (where available; read-only).
 - Actual agent snapshot requests from the dashboard, per server or for all online agents.
 - Per-agent management profiles (read, standard, extended) and approved sequential plans.

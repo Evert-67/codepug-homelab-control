@@ -109,6 +109,18 @@ class HubIntegration(unittest.TestCase):
         self.login()
         self.assertFalse(self.call('/api/dashboard')['nodes']['EB-UBU-HOME']['offline'])
 
+    def test_03b_health_logs_requires_approval(self):
+        self.login()
+        self.post_owner('/api/profiles',{'node':'EB-UBU-HOME','profile':'read'})
+        job=self.call('/api/mcp/request',{'node':'EB-UBU-HOME','action':'docker_health_logs','target':'web'},self.headers_mcp(),201)
+        self.assertEqual(job['status'],'pending')
+        self.assertIsNone(self.call('/api/agent/next',headers=self.headers_agent())['job'])
+        self.post_owner('/api/requests/'+job['id']+'/approve',{})
+        claimed=self.call('/api/agent/next',headers=self.headers_agent())['job']
+        self.assertEqual(claimed['id'],job['id'])
+        self.call('/api/agent/result',{'node':'EB-UBU-HOME','id':job['id'],'ok':True,'result':{'summary':'Health logs test'}},self.headers_agent())
+        self.post_owner('/api/profiles',{'node':'EB-UBU-HOME','profile':'standard'})
+
     def test_04_request_deny_and_invalid_action(self):
         self.login()
         self.post_owner('/api/requests',{'node':'EB-UBU-HOME','action':'shell','target':'rm -rf /'},400)
@@ -421,6 +433,20 @@ class V11Tests(unittest.TestCase):
         with patch.object(agent, 'proc', return_value={'ok':True,'output':'\n'.join(rows)}) as run:
             self.assertEqual(agent.docker_status()['count'], 60)
             self.assertIsNone(run.call_args.kwargs['limit'])
+
+    def test_docker_health_logs_policy_and_bound(self):
+        policy={'log_containers':['web']}
+        with patch.object(agent,'proc') as run:
+            self.assertFalse(agent.execute('docker_health_logs','other',policy)['ok'])
+            self.assertFalse(agent.execute('docker_health_logs','--bad',policy)['ok'])
+            run.assert_not_called()
+        health={'Log':[{'ExitCode':1,'Output':'password=secret123','Start':str(i)} for i in range(8)]}
+        with patch.object(agent,'proc',return_value={'ok':True,'output':json.dumps(health),'stderr':'secret123'}) as run:
+            result=agent.execute('docker_health_logs','web',policy)
+            self.assertTrue(result['ok'])
+            self.assertNotIn('secret123',result['output'])
+            self.assertEqual(len(json.loads(result['output'])),5)
+            self.assertEqual(run.call_args.args[0][-2:],['--','web'])
 
     def test_log_policy_and_redaction(self):
         policy = {'log_containers':['fileflows']}

@@ -74,6 +74,12 @@ def homelab_docker_logs(node: str, container: str) -> dict:
 
 
 @mcp.tool()
+def homelab_docker_health_logs(node: str, container: str) -> dict:
+    """Vraag maximaal vijf healthcheck-resultaten aan; dashboardgoedkeuring en lokale logrechten vereist."""
+    return hub('/api/mcp/request', {'node':node,'action':'docker_health_logs','target':container,'reason':'Diagnostiek Docker healthcheck'})
+
+
+@mcp.tool()
 def homelab_health_check() -> dict:
     """Beoordeel laatst ontvangen snapshots; geen actieve tests of wijzigingen op hosts."""
     result = {}
