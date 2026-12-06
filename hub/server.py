@@ -88,6 +88,7 @@ def db():
 def init_db():
     with db() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS hub_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS node_profiles (
             node TEXT PRIMARY KEY, profile TEXT NOT NULL
         );
@@ -260,6 +261,13 @@ def ensure_legacy_devices():
         c.commit()
 
 
+def discovery_settings(c):
+    row=c.execute("SELECT value FROM hub_settings WHERE key='discovery'").fetchone()
+    if row: return json.loads(row['value'])
+    return {'agents':[x.strip() for x in os.getenv('DISCOVERY_AGENTS','').split(',') if x.strip()],
+            'networks':[x.strip() for x in os.getenv('DISCOVERY_NETWORKS','').split(',') if x.strip()]}
+
+
 def ingest_neighbors(c, observations):
     # Discovery is inventory only, never automatic enrollment or authorization.
     if not isinstance(observations,list): return
@@ -268,7 +276,7 @@ def ingest_neighbors(c, observations):
         try: ip=ipaddress.IPv4Address(str(item.get('ip','')))
         except ValueError: continue
         networks=[]
-        for cidr in os.getenv('DISCOVERY_NETWORKS','').split(','):
+        for cidr in discovery_settings(c)['networks']:
             try:
                 network=ipaddress.IPv4Network(cidr.strip(),strict=False)
                 if network.prefixlen>=16: networks.append(network)
@@ -508,10 +516,11 @@ def view_state():
         plans = plans_state(c)
         profiles = {name:profile_for(c,name) for name in nodes}
         netalertx=[dict(x) for x in c.execute('SELECT * FROM netalertx_sync ORDER BY instance')]
+        discovery=discovery_settings(c)
     for n in nodes.values():
         n['offline'] = now() - n['last_seen'] > 180
     ensure_legacy_devices()
-    return {'generated_at': now(), 'devices':network_devices(), 'netalertx':netalertx, 'nodes': nodes, 'jobs': jobs, 'events': events,
+    return {'generated_at': now(), 'devices':network_devices(), 'netalertx':netalertx, 'discovery':discovery, 'nodes': nodes, 'jobs': jobs, 'events': events,
             'rollouts':rollouts, 'plans':plans, 'profiles':profiles, 'actions': list(ACTIONS), 'version':VERSION, 'mcp_tools': MCP_TOOLS}
 
 
@@ -716,7 +725,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     c.execute('INSERT INTO nodes(name,seen_at,snapshot) VALUES(?,?,?) '
                               'ON CONFLICT(name) DO UPDATE SET seen_at=excluded.seen_at,snapshot=excluded.snapshot',
                               (node, now(), serial))
-                    if node in {x.strip() for x in os.getenv('DISCOVERY_AGENTS','').split(',') if x.strip()}:
+                    if node in discovery_settings(c)['agents']:
                         ingest_neighbors(c,snap.get('network_neighbors',[]))
                     if first:
                         event(c, node, 'connected', 'Agent voor het eerst gezien')
@@ -736,6 +745,12 @@ class HubHandler(BaseHTTPRequestHandler):
                                         'WHERE id=? AND node=? AND status=?',
                                         (status, result, now(), job_id, node, 'running')).rowcount
                     if updated:
+                        job=c.execute('SELECT action FROM jobs WHERE id=?',(job_id,)).fetchone()
+                        fresh=payload.get('snapshot')
+                        if status=='completed' and job and job['action']=='snapshot' and isinstance(fresh,dict):
+                            fresh_serial=json.dumps(fresh,ensure_ascii=False)
+                            if len(fresh_serial)<=450000:
+                                c.execute('INSERT INTO nodes(name,seen_at,snapshot) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET seen_at=excluded.seen_at,snapshot=excluded.snapshot',(node,now(),fresh_serial))
                         event(c, node, status, str(value.get('result', {}).get('summary', ''))[:300])
                         finish_release_step(c,job_id,status=='completed')
                         finish_plan_step(c,job_id,status=='completed')
@@ -773,6 +788,18 @@ class HubHandler(BaseHTTPRequestHandler):
                 return self.send_json({'error': str(e)}, 400)
         if not self.protected_post():
             return
+        if path == '/api/settings/discovery':
+            agents=value.get('agents'); networks=value.get('networks')
+            if not isinstance(agents,list) or not isinstance(networks,list) or len(agents)>100 or len(networks)>100 or any(not isinstance(n,str) or n not in registered_names() for n in agents):
+                return self.send_json({'error':'Ongeldige netwerkverkenners'},400)
+            try:
+                parsed=[ipaddress.IPv4Network(n,strict=True) for n in networks if isinstance(n,str)]
+                if len(parsed)!=len(networks) or any(n.prefixlen<16 for n in parsed): raise ValueError()
+            except ValueError: return self.send_json({'error':'Gebruik IPv4-subnetten van /16 of kleiner'},400)
+            with db() as c:
+                c.execute("INSERT INTO hub_settings VALUES('discovery',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(json.dumps({'agents':sorted(set(agents)),'networks':sorted(set(map(str,parsed)))}),))
+                event(c,'','settings_changed','Netwerkdetectie aangepast')
+            return self.send_json({'ok':True})
         if path == '/api/profiles':
             node=str(value.get('node','')); profile=str(value.get('profile',''))
             if node not in registered_names() or profile not in PROFILES: return self.send_json({'error':'Ongeldig profiel'},400)
