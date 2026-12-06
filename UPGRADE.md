@@ -1,3 +1,18 @@
+# Upgrade 1.3.0 → 1.4.0
+
+Gebruik uitsluitend de door de eigenaar ondertekende release. De aanbevolen route is de bestaande centrale release-updater (zie RELEASE-MANAGEMENT.md), met expliciete dashboardgoedkeuring. De updaterprotocolbestanden blijven compatibel met 1.3.
+
+## Handmatige hubupgrade (alternatief)
+1. Controleer de ondertekende manifestchecksum en de bijbehorende assetchecksums volgens RELEASE-MANAGEMENT.md. Gebruik de beoordeelde releasecommit als bron voor het installatiescript en de uitgepakte geverifieerde hubasset als softwarebron (kopieer upgrade-v1.4.sh en release/hub-install.sh vanuit die commit naar de uitgepakte map).
+2. Rond lopende onderhoudsopdrachten af en maak een externe volume/VM-back-up. Zorg voor voldoende vrije schijfruimte en behoud de oude Docker-images.
+3. Voer vanuit de aparte uitgepakte map uit: `sudo bash upgrade-v1.4.sh /opt/codepug-homelab-control`.
+4. Controleer versie 1.4.0, dashboard, geschiedenis, alle bestaande agents en MCP. De installer maakt een root-only back-up van bron, .env, Compose en SQLite; laat bestaande instellingen en volumes intact. Bij normale build/start/healthcheck-fouten wordt de eerdere software teruggezet.
+5. Upgrade bestaande agents één voor één via de ondertekende releaseprocedure. Gebruik geen bootstrap of nieuwe enrollment voor bestaande agents. Controleer na elke agent de heartbeat, versie en lokale allowlist. Nieuwe optionele rechten blijven uit totdat lokaal expliciet ingesteld.
+
+Bij fouten: stop de uitrol, behoud alle back-ups en volg de rollback-instructies hieronder. Herstel nooit automatisch een oudere database over nieuwere auditgegevens.
+
+## Historische 1.3 upgrade en algemene rollback-instructies
+
 # CodePug Homelab Control 1.3.0 — eenmalige upgrade van v1.2
 
 Dit is een lokaal geteste ontwikkelrelease. Geen productie-installatie of echte Docker-build is uitgevoerd tijdens ontwikkeling. Gebruik eerst een snapshot of externe back-up. Bestaande rechten blijven behouden; release-updates staan standaard uit. Het nieuwe menu is Software & releases; de andere menu's, thema en instellingen blijven behouden.

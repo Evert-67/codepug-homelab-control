@@ -404,6 +404,16 @@ class VerifiedCopyTests(unittest.TestCase):
 
 
 class V11Tests(unittest.TestCase):
+    def test_docker_compose_metadata(self):
+        row = {'Names':'web','Image':'example','State':'running','Status':'Up (unhealthy)',
+               'Labels':'secret=hidden,com.docker.compose.project=demo,com.docker.compose.service=web,com.docker.compose.depends_on=db:service_healthy:false'}
+        with patch.object(agent, 'proc', return_value={'ok':True,'output':json.dumps(row)}):
+            c=agent.docker_status()['containers'][0]
+        self.assertEqual(c['health'],'unhealthy')
+        self.assertEqual(c['compose']['project'],'demo')
+        self.assertEqual(c['compose']['depends_on'],'db:service_healthy:false')
+        self.assertNotIn('hidden',json.dumps(c))
+
     def test_inventory_long_output(self):
         rows = [json.dumps({'Names': 'container'+str(i), 'Image': 'x'*100, 'State':'running', 'Status':'Up'}) for i in range(60)]
         with patch.object(agent, 'proc', return_value={'ok':True,'output':'\n'.join(rows)}) as run:

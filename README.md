@@ -3,6 +3,7 @@
 **Status:** development candidate; release assets are unsigned until the owner signs the manifest. Do not deploy unsigned assets as a trusted release.
 
 ## 1.4 capabilities
+- Docker health status, Compose project/service, configured paths and dependency labels (where available; read-only).
 - Actual agent snapshot requests from the dashboard, per server or for all online agents.
 - Per-agent management profiles (read, standard, extended) and approved sequential plans.
 - Personal Linux/systemd enrollment installer; existing installations are refused.
@@ -11,7 +12,7 @@
 - Verified single-file copying between locally authorized storage roots; original retained, no overwrite. Automated deletion/move is NOT enabled.
 
 ## Configuration and upgrade
-See UPGRADE.md for the existing installer and preservation/rollback procedure; its historical 1.3 commands are not 1.4 installation instructions. See RELEASE-MANAGEMENT.md for the signing protocol. Existing agents must use the signed update path; do not run bootstrap again.
+See UPGRADE.md for the 1.3 to 1.4 upgrade and preservation/rollback procedure. See RELEASE-MANAGEMENT.md for the signing protocol. Existing agents must use the signed update path; do not run bootstrap again.
 
 The hub accepts deployment-owned environment variables:
 - HUB_AGENT_NODE: registered hub host; legacy default EB-UBU-HOME.

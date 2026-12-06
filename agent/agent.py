@@ -106,8 +106,17 @@ def docker_status():
     for line in r['output'].splitlines():
         try:
             val = json.loads(line)
+            labels = {}
+            for label in str(val.get('Labels') or '').split(','):
+                key, sep, value = label.partition('=')
+                if sep and key.startswith('com.docker.compose.'):
+                    labels[key.removeprefix('com.docker.compose.')] = value[:500]
+            status = str(val.get('Status', ''))
+            health = re.search(r'\((healthy|unhealthy|health: starting)\)', status)
             out.append({'name': val.get('Names', ''), 'image': val.get('Image', ''),
-                        'state': val.get('State', ''), 'status': val.get('Status', '')})
+                        'state': val.get('State', ''), 'status': status,
+                        'health': health[1].removeprefix('health: ') if health else 'unknown',
+                        'compose': {key: labels[key] for key in ('project','service','project.working_dir','project.config_files','depends_on') if key in labels}})
         except json.JSONDecodeError:
             continue
     return {'containers': out[:150], 'count': len(out), 'truncated': len(out) > 150}
