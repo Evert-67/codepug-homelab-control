@@ -15,7 +15,7 @@ from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 
 NODE = os.environ.get('CP_NODE', platform.node())
-HUB = os.environ.get('CP_HUB', 'http://192.168.2.20:8780').rstrip('/')
+HUB = os.environ.get('CP_HUB', '').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
 VERSION = '1.4.0'
@@ -127,7 +127,7 @@ def apt_packages():
 
 def network_neighbors():
     """Passive IPv4 neighbor cache from the designated LAN observer."""
-    if NODE!='EB-UBU-HOME': return []
+    if policy().get('network_discovery') is not True: return []
     r=proc(['ip','-j','-4','neigh','show'],timeout=5,limit=None)
     if not r['ok']: return []
     try:
@@ -205,7 +205,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -382,14 +382,20 @@ def extra_execute(action, target, p):
     if action == 'mount_recovery' and not target and p.get('allow_mount_recovery') is True:
         # Never hide local files or mount arbitrary paths requested remotely.
         mounts = []
+        allowed=p.get('mount_recovery_paths')
+        if not isinstance(allowed,list): return deny
         for line in Path('/etc/fstab').read_text().splitlines():
             fields = line.split()
-            if len(fields) >= 3 and fields[2]=='cifs' and fields[1] in ('/mnt/nas/media','/mnt/mp3') and fields[0].startswith('//192.168.2.8/'):
-                mounts.append(fields[1])
+            if len(fields)>=3 and not line.lstrip().startswith('#') and fields[2] in ('cifs','nfs','nfs4') and fields[1] in allowed:
+                path=Path(fields[1])
+                if path.is_absolute() and str(path)==fields[1] and '..' not in path.parts and str(path)!='/' and not private_path(str(path)):
+                    mounts.append((fields[1],fields[2],fields[0]))
         if not mounts: return deny
-        for path in mounts:
-            check = proc(['findmnt','-rn','-M',path,'-t','cifs'],timeout=5)
-            if check['ok']: continue
+        for path,fstype,source in mounts:
+            check = proc(['findmnt','-rn','-M',path,'-o','SOURCE,FSTYPE'],timeout=5)
+            if check['ok']:
+                if check['output'].strip().split()==[source,fstype]: continue
+                return {'ok':False,'summary':'Unexpected existing mount; no changes','output':path}
             if os.path.ismount(path): return deny
             root = Path(path)
             if root.resolve()!=root or not root.is_dir(): return deny
@@ -397,6 +403,8 @@ def extra_execute(action, target, p):
                 return {'ok':False,'summary':'Local files exist; mount recovery stopped','output':path}
             result = proc(['mount','--',path],timeout=40)
             if not result['ok']: return {'ok':False,'summary':'Mount failed','output':redact_logs(result['output'])}
+            verified=proc(['findmnt','-rn','-M',path,'-o','SOURCE,FSTYPE'],timeout=5)
+            if not verified['ok'] or verified['output'].strip().split()!=[source,fstype]: return {'ok':False,'summary':'Mount verification failed','output':path}
         return {'ok':True,'summary':'Configured NAS mounts restored; container bind mounts may need restart','output':str(mounts)}
     if action == 'maintenance_backup' and not target:
         return maintenance_backup(p)
