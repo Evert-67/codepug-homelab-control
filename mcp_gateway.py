@@ -183,6 +183,19 @@ def homelab_request_file_inventory(node: str, directory: str = '/') -> dict:
     return hub('/api/mcp/request',{'node':node,'action':'file_inventory','target':directory,'reason':'Read-only storage inventory'})
 
 
+@mcp.tool()
+def homelab_request_wake_on_lan(mac: str, sender: str = '') -> dict:
+    """Request wake of a locally authorized device via an online agent. Always requires owner approval. Sending is not proof of boot."""
+    mac=mac.lower()
+    state=hub('/api/mcp/status')
+    candidates=[name for name,n in state.get('nodes',{}).items() if not n.get('offline',True)
+                and mac in n.get('wol_targets',[]) and state.get('profiles',{}).get(name) in ('standard','extended')]
+    if sender and sender not in candidates: raise ValueError('Selected sender not authorized or offline')
+    if not candidates: raise ValueError('No authorized online sender')
+    if not sender and len(candidates)>1: return {'error':'Choose sender','senders':sorted(candidates)}
+    return hub('/api/mcp/request',{'node':sender or candidates[0],'action':'wake_on_lan','target':mac,'reason':'Wake-on-LAN requested; verify startup separately'})
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
