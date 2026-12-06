@@ -40,11 +40,12 @@ function renderAudit(){
 }
 
 function route(){
-  const page=location.hash.slice(1).split('/')[0]||'overview';
-  const active=['requests','settings','releases','activity','network'].includes(page)?page:'overview';
+  const [page,encoded]=location.hash.slice(1).split('/');
+  const active=['servers','docker','requests','settings','releases','activity','network'].includes(page)?page:'overview';
   for(const id of ['overview','servers','docker','requests','activity','prompts','settings','releases','stats','alerts','network']) $(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));
-  detailNode='';renderDetail();
-  document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));
+  try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}
+  renderDetail();
+  document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+(active==='servers'||active==='docker'?'overview':active)));
 }
 async function checkServers(name){
   const entries=Object.entries(current.nodes||{}).filter(([key,n])=>(!name||name===key)&&!n.offline);
