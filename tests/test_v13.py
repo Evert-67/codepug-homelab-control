@@ -80,6 +80,30 @@ class ReleaseAPI(unittest.TestCase):
         rid=self.proposal();self.login();self.owner('/api/releases/'+rid+'/deny');self.assertEqual(self.state()['status'],'denied')
         self.assertTrue(all(x['status']=='denied' for x in self.state()['steps']))
 
+    def test_newly_enrolled_agent_in_release_plan(self):
+        node='NEW-LINUX'
+        with hub.db() as c:
+            c.execute('INSERT INTO enrolled_agents VALUES(?,?,?)',(node,'hash',hub.now()))
+            c.execute('INSERT INTO nodes VALUES(?,?,?)',(node,hub.now(),json.dumps({'agent_version':hub.VERSION,'updater_ready':True})))
+        rid=self.proposal()
+        steps=self.state()['steps']
+        self.assertIn(node,[j['node'] for j in steps])
+        self.assertEqual(len(steps),len(NODES)+2)
+        self.assertEqual(steps[-1]['action'],'release_hub')
+        self.assertEqual(steps[-1]['node'],'EB-UBU-HOME')
+        self.login()
+        self.owner('/api/releases/'+rid+'/approve')
+
+    def test_changed_membership_requires_new_approval(self):
+        rid=self.proposal()
+        self.login()
+        with hub.db() as c:
+            c.execute('INSERT INTO enrolled_agents VALUES(?,?,?)',('NEW-LINUX','hash',hub.now()))
+            c.execute('INSERT INTO nodes VALUES(?,?,?)',('NEW-LINUX',hub.now(),json.dumps({'agent_version':hub.VERSION,'updater_ready':True})))
+        self.owner('/api/releases/'+rid+'/approve',expected=409)
+        self.assertEqual(self.state()['status'],'pending')
+        for n in NODES:self.assertIsNone(self.poll(n))
+
 class ReleaseVerification(unittest.TestCase):
     def test_target_validation(self):
         self.assertEqual(protocol.parse_target(TARGET),(V,'a'*64))
