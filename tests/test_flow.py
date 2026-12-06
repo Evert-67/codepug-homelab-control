@@ -197,6 +197,43 @@ class HubIntegration(unittest.TestCase):
         self.assertIn('CP_TOKEN=secret\n',namespace['CONFIG'])
         self.assertEqual(namespace['FILES']['VERSION'].strip(),hub.VERSION)
 
+    def test_12_generic_storage_request(self):
+        node='EB-UBU-HOME'
+        self.login()
+        self.post_owner('/api/profiles',{'node':node,'profile':'read'})
+        for directory in ('relative','/tmp/../etc','/tmp//data'):
+            self.call('/api/mcp/request',{'node':node,'action':'file_inventory','target':directory},self.headers_mcp(),400)
+        j=self.call('/api/mcp/request',{'node':node,'action':'file_inventory','target':'/var/lib/docker'},self.headers_mcp(),201)
+        self.assertEqual(j['status'],'approved')
+        claimed=self.call('/api/agent/next',headers=self.headers_agent())['job']
+        self.assertEqual(claimed['target'],'/var/lib/docker')
+        self.call('/api/agent/result',{'node':node,'id':j['id'],'ok':True,'result':{}},self.headers_agent())
+
+class GenericStorageTests(unittest.TestCase):
+    def test_inventory_excludes_links_and_reports_sizes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'data';root.mkdir()
+            (root/'sub').mkdir()
+            (root/'sub'/'large').write_bytes(b'x'*100)
+            (root/'small').write_bytes(b'x'*10)
+            (root/'outside').symlink_to('/etc',target_is_directory=True)
+            (root/'link').symlink_to(root/'small')
+            with patch.object(agent,'storage_inventory',return_value=[]):
+                result=agent.file_inventory(str(root))
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['logical_bytes'],110)
+            self.assertEqual(result['largest'][0]['relative_path'],'sub/large')
+            self.assertEqual(result['directories'][0]['relative_path'],'sub')
+            self.assertFalse(agent.file_inventory('/etc')['ok'])
+            self.assertFalse(agent.file_inventory(str(root/'outside'))['ok'])
+
+    def test_storage_discovery_excludes_pseudo_filesystems(self):
+        payload={'filesystems':[{'target':'/','fstype':'ext4','size':100},{'target':'/media/share','fstype':'cifs','size':200},{'target':'/proc','fstype':'proc'}]}
+        with patch.object(agent,'proc',return_value={'ok':True,'output':json.dumps(payload)}):
+            result=agent.storage_inventory()
+        self.assertEqual([x['path'] for x in result],['/','/media/share'])
+        self.assertTrue(result[1]['remote'])
+
 
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
