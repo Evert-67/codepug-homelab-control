@@ -10,6 +10,8 @@ import time
 import tempfile
 import stat
 import heapq
+import socket
+import ipaddress
 from pathlib import Path
 from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
@@ -166,6 +168,55 @@ def diagnostic_snapshot():
     return {'measured_at':int(time.time()),'mounts':mounts['output'],'expected_mounts':expected,'docker_mounts':inventory,'disk_usage':usage,'storage':storage_inventory()}
 
 
+def valid_wol_mac(mac):
+    return bool(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac)) and mac!='00:00:00:00:00:00' and not int(mac[:2],16)&1
+
+
+def wol_targets(p):
+    # Local owner explicitly chooses MAC and broadcast address, never remote input.
+    raw=p.get('wol_targets')
+    if not isinstance(raw,dict): return {}
+    result={}
+    for mac,broadcast in raw.items():
+        if not isinstance(mac,str) or not valid_wol_mac(mac) or not isinstance(broadcast,str): continue
+        try:
+            ip=ipaddress.IPv4Address(broadcast)
+            if ip.is_multicast or ip.is_loopback or ip.is_unspecified: continue
+        except ValueError: continue
+        result[mac]=str(ip)
+    return result
+
+
+def wol_interfaces():
+    result=[]
+    if not shutil.which('ethtool'): return result
+    for interface in sorted(Path('/sys/class/net').glob('*'))[:32]:
+        if not (interface/'device').exists() or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',interface.name): continue
+        try: mac=(interface/'address').read_text().strip().lower()
+        except OSError: continue
+        if not valid_wol_mac(mac): continue
+        r=proc(['ethtool',interface.name],timeout=2)
+        supports=re.search(r'^\s*Supports Wake-on:\s*([a-z]+)',r['output'],re.M)
+        enabled=re.search(r'^\s*Wake-on:\s*([a-z]+)',r['output'],re.M)
+        if supports:
+            result.append({'interface':interface.name,'mac':mac,'magic_supported':'g' in supports[1],'magic_enabled':bool(enabled and 'g' in enabled[1])})
+    return result
+
+
+def wake_device(mac,p):
+    targets=wol_targets(p)
+    if mac not in targets: return {'ok':False,'summary':'Wake-on-LAN target not locally authorized'}
+    packet=b'\xff'*6+bytes.fromhex(mac.replace(':',''))*16
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+            sock.settimeout(3)
+            sock.sendto(packet,(targets[mac],9))
+    except OSError:
+        return {'ok':False,'summary':'Wake-on-LAN packet could not be sent'}
+    return {'ok':True,'summary':'Magic packet sent; device startup not yet verified'}
+
+
 def snapshot(include_packages=True, previous_packages=None):
     drive = shutil.disk_usage('/')
     try:
@@ -183,6 +234,8 @@ def snapshot(include_packages=True, previous_packages=None):
     data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
     data['network_neighbors'] = network_neighbors()
     data['storage'] = storage_inventory()
+    data['wol_targets'] = sorted(wol_targets(policy()))
+    data['wol_interfaces'] = wol_interfaces() if include_packages else []
     return data
 
 
@@ -205,7 +258,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -246,7 +299,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('wake_on_lan','file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -352,6 +405,8 @@ def extra_execute(action, target, p):
     valid = bool(SAFE_NAME.fullmatch(target))
 
 
+    if action == 'wake_on_lan':
+        return wake_device(target,p)
     if action == 'file_inventory':
         return file_inventory(target)
     if action == 'disk_diagnosis' and not target:
