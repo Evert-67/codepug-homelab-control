@@ -153,6 +153,8 @@ $('enroll-agent').addEventListener('click',async()=>{
 
 function renderNetwork(){
  const devices=current.devices||[];
+ const sync=document.createElement('p');
+ sync.textContent=(current.netalertx||[]).map(x=>x.instance+': '+(x.ok?'Gesynchroniseerd ('+x.count+' apparaten)':'Synchronisatie mislukt; vorige gegevens behouden')).join(' · ')||'NetAlertX: niet geconfigureerd of nog geen synchronisatie';
  const select=$('enroll-device'),selected=select.value;
  select.replaceChildren(new Option('Nieuw apparaat',''),...devices.filter(d=>!d.ignored).map(d=>new Option(d.label,d.id)));
  if([...select.options].some(o=>o.value===selected))select.value=selected;
@@ -172,10 +174,16 @@ function renderNetwork(){
    const link=document.createElement('select');link.add(new Option('Bestaande agent koppelen',''));for(const node of Object.keys(current.nodes||{}))link.add(new Option(node,node));
    const role=document.createElement('select');for(const k of ['linux','nas','monitor','service'])role.add(new Option(k,k));
    const attach=document.createElement('button');attach.className='ghost';attach.textContent='Koppelen';attach.onclick=async()=>{if(!link.value)return;try{await api('/api/devices/link',{id:d.id,node:link.value,role:role.value});await refresh();}catch(e){error(e.message);}};
-   card.append(heading,info,agents,name,kind,cLabel,iLabel,save,document.createElement('hr'),link,role,attach);
+   const observations=document.createElement('div');
+   for(const x of d.netalertx||[]){
+     const p=document.createElement('p');
+     p.textContent=['NetAlertX: '+x.instance,x.name,x.ip,x.vendor,x.kind,x.status,'Import: '+new Date(x.synced_at*1000).toLocaleString()].filter(Boolean).join(' · ');
+     observations.append(p);
+   }
+   card.append(heading,info,observations,agents,name,kind,cLabel,iLabel,save,document.createElement('hr'),link,role,attach);
    return card;
  });
- $('network-devices').replaceChildren(...rows);
+ $('network-devices').replaceChildren(sync,...rows);
 }
 
 function renderProfiles(){
