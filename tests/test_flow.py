@@ -362,6 +362,46 @@ class VerifiedCopyTests(unittest.TestCase):
             self.assertFalse(agent.copy_verified(self.target,self.policy)['ok'])
         self.assertEqual(set(self.root.iterdir()),{self.src})
 
+class VerifiedCopyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.src=self.root/'source.bin'
+        self.dst=self.root/'destination.bin'
+        self.src.write_bytes(b'CodePug data'*1024)
+        self.spec=json.dumps({'source':str(self.src),'destination':str(self.dst)})
+
+    def test_copy_verifies_content_and_retains_source(self):
+        with patch.object(agent,'transfer_path',side_effect=lambda path,p,role:Path(path)):
+            result=agent.copy_verified(self.spec,{})
+        self.assertTrue(result['ok'],result)
+        self.assertEqual(self.dst.read_bytes(),self.src.read_bytes())
+        self.assertEqual(result['sha256'],hashlib.sha256(self.src.read_bytes()).hexdigest())
+        self.assertEqual(sorted(x.name for x in self.root.iterdir()),['destination.bin','source.bin'])
+
+    def test_existing_destination_never_overwritten(self):
+        self.dst.write_bytes(b'existing')
+        with patch.object(agent,'transfer_path',side_effect=lambda path,p,role:Path(path)):
+            self.assertFalse(agent.copy_verified(self.spec,{})['ok'])
+        self.assertEqual(self.dst.read_bytes(),b'existing')
+        self.assertTrue(self.src.exists())
+
+    def test_failed_publication_cleans_temp_and_retains_source(self):
+        with patch.object(agent,'transfer_path',side_effect=lambda path,p,role:Path(path)), patch.object(agent.os,'link',side_effect=OSError('unsupported')):
+            self.assertFalse(agent.copy_verified(self.spec,{})['ok'])
+        self.assertEqual(list(self.root.iterdir()),[self.src])
+
+    def test_missing_mount_and_unapproved_root_refuse(self):
+        policy={'file_transfer_roots':[{'path':str(self.root),'mount':str(self.root),'source':'//nas/share','read':True,'write':True}]}
+        with patch.object(agent.os.path,'ismount',return_value=False):
+            self.assertFalse(agent.copy_verified(self.spec,policy)['ok'])
+        with patch.object(agent.os.path,'ismount',return_value=True), patch.object(agent,'proc',return_value={'ok':True,'output':'wrong-source'}):
+            self.assertFalse(agent.copy_verified(self.spec,policy)['ok'])
+        self.assertFalse(agent.copy_verified(self.spec,{})['ok'])
+        self.assertFalse(self.dst.exists())
+        self.assertTrue(self.src.exists())
+
 
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
