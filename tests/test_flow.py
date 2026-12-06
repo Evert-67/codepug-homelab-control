@@ -234,6 +234,52 @@ class GenericStorageTests(unittest.TestCase):
         self.assertEqual([x['path'] for x in result],['/','/media/share'])
         self.assertTrue(result[1]['remote'])
 
+class NetAlertXTests(unittest.TestCase):
+    def test_import_preserves_owner_fields_and_links(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(hub,'DATA_PATH',Path(d)/'db.sqlite'):
+            hub.init_db()
+            payload={'success':True,'devices':[{'devMAC':'02:11:22:33:44:55','devName':'NAS','devIP':'10.0.0.2','devType':'NAS','devVendor':'Vendor','devStatus':'online'}]}
+            with hub.db() as c:
+                c.execute('BEGIN IMMEDIATE')
+                self.assertEqual(hub.import_netalertx(c,'site-a',payload),1)
+                ident=c.execute('SELECT id FROM devices').fetchone()['id']
+                c.execute("UPDATE devices SET label='My NAS',candidate=1,ignored=1 WHERE id=?",(ident,))
+                c.execute("INSERT INTO device_agents VALUES('nas-agent',?,'nas')",(ident,))
+                payload['devices'][0]['devName']='Changed'
+                payload['devices'][0]['devStatus']='offline'
+                hub.import_netalertx(c,'site-a',payload)
+                hub.import_netalertx(c,'site-b',payload)
+                c.commit()
+            row=hub.network_devices()[0]
+            self.assertEqual(row['label'],'My NAS')
+            self.assertEqual(row['ignored'],1)
+            self.assertEqual(row['candidate'],1)
+            self.assertEqual(row['agents'][0]['node'],'nas-agent')
+            self.assertEqual(len(row['netalertx']),2)
+            self.assertEqual(row['netalertx'][0]['status'],'offline')
+            self.assertEqual(row['seen_at'],0)
+
+    def test_bad_payload_and_http_opt_in(self):
+        with patch.dict(os.environ,{'NETALERTX_INSTANCES_JSON':json.dumps([{'name':'lan','url':'http://10.0.0.2:20212','token':'secret'}])}):
+            with self.assertRaises(ValueError):hub.netalertx_instances()
+        with patch.dict(os.environ,{'NETALERTX_INSTANCES_JSON':json.dumps([{'name':'lan','url':'http://10.0.0.2:20212','token':'secret','allow_http':True}])}):
+            self.assertEqual(len(hub.netalertx_instances()),1)
+        with self.assertRaises(ValueError):hub.import_netalertx(None,'lan',{'success':False})
+
+    def test_sync_failure_keeps_previous_data(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(hub,'DATA_PATH',Path(d)/'db.sqlite'):
+            hub.init_db()
+            cfg={'name':'lan','url':'https://example.test','token':'secret'}
+            with hub.db() as c:
+                hub.import_netalertx(c,'lan',{'success':True,'devices':[{'devMAC':'02:11:22:33:44:55','devName':'router'}]})
+            with patch.object(hub,'build_opener',side_effect=OSError('failure')):
+                hub.sync_netalertx(cfg)
+            self.assertEqual(len(hub.network_devices()[0]['netalertx']),1)
+            with hub.db() as c:
+                row=c.execute('SELECT * FROM netalertx_sync').fetchone()
+                self.assertEqual(row['ok'],0)
+                self.assertEqual(row['count'],1)
+
 
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
