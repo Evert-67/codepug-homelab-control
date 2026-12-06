@@ -158,11 +158,12 @@ def diagnostic_snapshot():
         except (ValueError,TypeError):
             pass
     usage = []
-    for path in ('/opt/sabnzbd/complete','/mnt/nas/Downloads','/opt/arr/config-lidarr/MediaCover','/var/lib/docker/containers'):
+    paths=sorted({m['Source'] for c in inventory for m in c['mounts'] if isinstance(m.get('Source'),str) and m['Source'].startswith('/') and not private_path(m['Source'])})
+    for path in paths[:5]:
         if Path(path).is_dir():
             r = proc(['du','-sxB1','--',path], timeout=10)
             usage.append({'path':path,'ok':r['ok'],'output':r['output'][:1000]})
-    return {'measured_at':int(time.time()),'mounts':mounts['output'],'expected_mounts':expected,'docker_mounts':inventory,'disk_usage':usage}
+    return {'measured_at':int(time.time()),'mounts':mounts['output'],'expected_mounts':expected,'docker_mounts':inventory,'disk_usage':usage,'storage':storage_inventory()}
 
 
 def snapshot(include_packages=True, previous_packages=None):
@@ -181,6 +182,7 @@ def snapshot(include_packages=True, previous_packages=None):
             apt_packages() if include_packages else (previous_packages or {})}
     data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
     data['network_neighbors'] = network_neighbors()
+    data['storage'] = storage_inventory()
     return data
 
 
@@ -276,42 +278,73 @@ def maintenance_backup(p, extra=()):
         return {'ok':False,'summary':'Configuratieback-up mislukt','output':str(e)[:300]}
 
 
-FILE_ROOTS = {'sab-complete':'/opt/sabnzbd/complete','downloads':'/mnt/nas/Downloads','lidarr-artwork':'/opt/arr/config-lidarr/MediaCover'}
+# Filesystem discovery is dynamic; never assume a hostname or container name.
+PSEUDO_FS = {'proc','sysfs','devtmpfs','devpts','tmpfs','cgroup','cgroup2','securityfs','debugfs','tracefs','pstore','mqueue','hugetlbfs','configfs','fusectl','autofs','nsfs','bpf','ramfs'}
+REMOTE_FS = {'cifs','smb3','nfs','nfs4','sshfs','fuse.sshfs','9p','ceph','glusterfs'}
+PRIVATE_ROOTS = ('/proc','/sys','/dev','/run','/etc','/root','/home','/var/lib/codepug-updater','/opt/codepug-agent','/opt/codepug-updater')
+
+def private_path(path):
+    return any(path==x or path.startswith(x+'/') for x in PRIVATE_ROOTS)
+
+def storage_inventory():
+    r=proc(['findmnt','-J','-l','-o','TARGET,FSTYPE,SIZE,USED,AVAIL','-b'],timeout=8,limit=None)
+    if not r['ok']: return []
+    try:
+        return [{'path':m['target'],'type':m['fstype'],'remote':m['fstype'] in REMOTE_FS,
+                 **{k:m.get(k) for k in ('size','used','avail')}}
+                for m in json.loads(r['output']).get('filesystems',[])
+                if m.get('fstype') not in PSEUDO_FS and isinstance(m.get('target'),str)
+                and not private_path(m['target'])][:256]
+    except (ValueError,TypeError,KeyError): return []
 
 def file_inventory(target):
-    """Bounded read-only metadata inventory; never follow links or cross filesystems."""
-    root=Path(FILE_ROOTS[target])
-    if root.resolve()!=root or not root.is_dir():
+    """Bounded metadata scan of an absolute directory, without file contents."""
+    root=Path(target)
+    if not root.is_absolute() or str(root)!=target or '..' in root.parts or private_path(target):
+        return {'ok':False,'summary':'Ongeldige of beschermde directory'}
+    try:
+        if root.resolve()!=root or not root.is_dir(): raise ValueError()
+        device=root.stat().st_dev
+    except (OSError,ValueError):
         return {'ok':False,'summary':'Map ontbreekt of is een symlink'}
     started=time.monotonic()
-    device=root.stat().st_dev
-    count=0; total=0; largest=[]; incomplete=False; errors=0
-    pending=[root]
-    while pending:
+    count=0; total=0; largest=[]; incomplete=False; errors=0; directories={}
+    mount_paths={m['path'] for m in storage_inventory()}
+    def walk_error(exc):
+        nonlocal errors
+        errors+=1
+    # fwalk uses directory descriptors and does not follow directory symlinks.
+    for directory,dirs,files,fd in os.fwalk(root,topdown=True,onerror=walk_error,follow_symlinks=False):
         if count>=50000 or time.monotonic()-started>15:
             incomplete=True;break
-        directory=pending.pop()
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    count+=1
-                    if count>50000 or time.monotonic()-started>15:
-                        incomplete=True;break
-                    try:
-                        info=entry.stat(follow_symlinks=False)
-                        if info.st_dev!=device or entry.is_symlink(): continue
-                        if stat.S_ISDIR(info.st_mode):
-                            if not os.path.ismount(entry.path): pending.append(Path(entry.path))
-                        elif stat.S_ISREG(info.st_mode):
-                            total+=info.st_size
-                            item=(info.st_size,str(Path(entry.path).relative_to(root))[:500])
-                            if len(largest)<30: heapq.heappush(largest,item)
-                            elif item>largest[0]: heapq.heapreplace(largest,item)
-                    except OSError: errors+=1
-        except OSError: errors+=1
+        for name in list(dirs):
+            p=os.path.join(directory,name)
+            try:
+                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if private_path(p) or p in mount_paths or info.st_dev!=device or not stat.S_ISDIR(info.st_mode):
+                    dirs.remove(name)
+            except OSError:
+                dirs.remove(name);errors+=1
+        for name in files:
+            count+=1
+            if count>50000 or time.monotonic()-started>15:
+                incomplete=True;break
+            try:
+                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if info.st_dev!=device or not stat.S_ISREG(info.st_mode): continue
+                relative=Path(directory,name).relative_to(root)
+                total+=info.st_size
+                top=relative.parts[0] if len(relative.parts)>1 else '.'
+                directories[top]=directories.get(top,0)+info.st_size
+                item=(info.st_size,str(relative)[:500])
+                if len(largest)<30: heapq.heappush(largest,item)
+                elif item>largest[0]: heapq.heapreplace(largest,item)
+            except OSError: errors+=1
+        if incomplete: break
     return {'ok':True,'summary':'Bestandsinventarisatie (alleen metadata)','root':str(root),
             'entries_examined':count,'logical_bytes':total,'partial':incomplete or bool(errors),
-            'errors':errors,'largest':[{'bytes':n,'relative_path':p} for n,p in sorted(largest,reverse=True)]}
+            'errors':errors,'largest':[{'bytes':n,'relative_path':p} for n,p in sorted(largest,reverse=True)],
+            'directories':[{'relative_path':p,'bytes':n} for p,n in sorted(directories.items(),key=lambda x:x[1],reverse=True)[:30]]}
 
 
 def extra_execute(action, target, p):
@@ -319,7 +352,7 @@ def extra_execute(action, target, p):
     valid = bool(SAFE_NAME.fullmatch(target))
 
 
-    if action == 'file_inventory' and NODE=='EB-UBU-ARR' and target in FILE_ROOTS:
+    if action == 'file_inventory':
         return file_inventory(target)
     if action == 'disk_diagnosis' and not target:
         return {'ok':True,'summary':'Storage diagnostic snapshot','diagnostics':diagnostic_snapshot()}
