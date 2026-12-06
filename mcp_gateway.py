@@ -169,6 +169,20 @@ def homelab_request_plan(node: str, steps: list[dict], reason: str = '') -> dict
     return hub('/api/mcp/plan', {'node':node,'steps':steps,'reason':reason})
 
 
+@mcp.tool()
+def homelab_storage_inventory(node: str) -> dict:
+    """Read dynamically discovered storage filesystems from the latest heartbeat."""
+    data=node_data(node)
+    if 'error' in data: return data
+    return {'node':node,'last_seen':data.get('last_seen'),'offline':data.get('offline'),'storage':data.get('storage',[])}
+
+
+@mcp.tool()
+def homelab_request_file_inventory(node: str, directory: str = '/') -> dict:
+    """Request bounded metadata-only scan of a directory on any registered Linux agent. Private directories and nested mounts are excluded. Results are in job history."""
+    return hub('/api/mcp/request',{'node':node,'action':'file_inventory','target':directory,'reason':'Read-only storage inventory'})
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
