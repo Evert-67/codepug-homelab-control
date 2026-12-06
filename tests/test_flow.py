@@ -304,6 +304,64 @@ class WakeOnLanTests(unittest.TestCase):
         with patch.object(agent.socket,'socket',side_effect=OSError('network unavailable')):
             self.assertFalse(agent.wake_device(mac,{'wol_targets':{mac:'10.0.0.255'}})['ok'])
 
+class VerifiedCopyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.src=self.root/'source';self.src.write_bytes(b'CodePug test data'*100)
+        self.dst=self.root/'destination'
+        self.target=json.dumps({'source':str(self.src),'destination':str(self.dst)})
+        self.policy={'file_transfer_roots':[{'path':str(self.root),'mount':str(self.root),'source':'test-storage','read':True,'write':True}]}
+        self.mount=patch.object(agent.os.path,'ismount',return_value=True)
+        self.mount.start();self.addCleanup(self.mount.stop)
+        self.find=patch.object(agent,'proc',return_value={'ok':True,'output':'test-storage'})
+        self.find.start();self.addCleanup(self.find.stop)
+
+    def test_verified_copy_keeps_original(self):
+        result=agent.copy_verified(self.target,self.policy)
+        self.assertTrue(result['ok'],result)
+        self.assertEqual(self.src.read_bytes(),self.dst.read_bytes())
+        self.assertEqual(result['sha256'],hashlib.sha256(self.src.read_bytes()).hexdigest())
+        self.assertEqual(set(self.root.iterdir()),{self.src,self.dst})
+
+    def test_existing_destination_never_overwritten(self):
+        self.dst.write_bytes(b'existing')
+        self.assertFalse(agent.copy_verified(self.target,self.policy)['ok'])
+        self.assertEqual(self.dst.read_bytes(),b'existing')
+        self.assertTrue(self.src.exists())
+
+    def test_missing_mount_and_wrong_source(self):
+        for mounted,source in ((False,'test-storage'),(True,'wrong-storage')):
+            with patch.object(agent.os.path,'ismount',return_value=mounted),patch.object(agent,'proc',return_value={'ok':True,'output':source}):
+                self.assertFalse(agent.copy_verified(self.target,self.policy)['ok'])
+                self.assertFalse(self.dst.exists())
+                self.assertTrue(self.src.exists())
+
+    def test_no_authorization_and_symlink(self):
+        self.assertFalse(agent.copy_verified(self.target,{})['ok'])
+        link=self.root/'link';link.symlink_to(self.src)
+        target=json.dumps({'source':str(link),'destination':str(self.dst)})
+        self.assertFalse(agent.copy_verified(target,self.policy)['ok'])
+        self.assertFalse(self.dst.exists())
+
+    def test_failed_publication_cleans_temporary_file(self):
+        with patch.object(agent.os,'link',side_effect=OSError('unsupported')):
+            self.assertFalse(agent.copy_verified(self.target,self.policy)['ok'])
+        self.assertEqual(set(self.root.iterdir()),{self.src})
+
+    def test_corrupted_copy_detected(self):
+        original_open=agent.os.open
+        def corrupt_open(path,flags,*args,**kwargs):
+            if isinstance(path,str) and path.startswith('.codepug-copy-') and flags & agent.os.O_ACCMODE == agent.os.O_RDONLY:
+                fd=original_open(path,agent.os.O_WRONLY,dir_fd=kwargs['dir_fd'])
+                try: agent.os.write(fd,b'CORRUPTED')
+                finally: agent.os.close(fd)
+            return original_open(path,flags,*args,**kwargs)
+        with patch.object(agent.os,'open',side_effect=corrupt_open):
+            self.assertFalse(agent.copy_verified(self.target,self.policy)['ok'])
+        self.assertEqual(set(self.root.iterdir()),{self.src})
+
 
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
