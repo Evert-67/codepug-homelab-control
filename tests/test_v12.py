@@ -24,7 +24,7 @@ class V12(unittest.TestCase):
             self.assertTrue(agent.execute('network_diagnosis','',{'allow_network_diagnosis':True})['ok'])
             self.assertEqual([c.args[0] for c in run.call_args_list],[['ip','-brief','address'],['ip','route','show'],['ss','-lntu']])
     def test_hub_validation(self):
-        with patch.object(server,'TOKEN_MAP',{'node':'token'}):
+        with patch.object(server,'registered_names',return_value={'node'}):
             for a,t in [('docker_update','--help'),('schedule_reboot','0'),('network_diagnosis','anything')]:
                 with self.assertRaises(ValueError):server.validate_action('node',a,t)
             server.validate_action('node','schedule_reboot','15')

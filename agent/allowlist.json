@@ -9,5 +9,7 @@
   "allow_network_diagnosis": false,
   "allow_reboot": false,
   "backup_paths": [],
-  "allow_release_updates": false
+  "allow_release_updates": false,
+  "allow_mount_recovery": false,
+  "allow_lidarr_cache_cleanup": false
 }
