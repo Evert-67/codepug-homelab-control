@@ -1,6 +1,6 @@
 'use strict';
 let csrf = '';
-const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot'];
+const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot','file_inventory','start_container','stop_container','schedule_shutdown'];
 let detailNode='';
 let current = {nodes:{}, jobs:[],events:[]};
 const $ = id => document.getElementById(id);
@@ -46,6 +46,16 @@ function route(){
   detailNode='';renderDetail();
   document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));
 }
+async function checkServers(name){
+  const entries=Object.entries(current.nodes||{}).filter(([key,n])=>(!name||name===key)&&!n.offline);
+  const result=await Promise.allSettled(entries.map(([node])=>api('/api/requests',{node,action:'snapshot',target:'',reason:'Actuele statuscontrole vanuit dashboard'})));
+  await refresh();
+  checkPrompts(name);
+  const note=document.createElement('p');
+  note.textContent=result.filter(x=>x.status==='fulfilled').length+' actuele controles aangevraagd; resultaten verschijnen na uitvoering door de agents. Prompts gebruiken de laatst ontvangen metingen.';
+  $('simple-prompts').prepend(note);
+  if(result.some(x=>x.status==='rejected'))error('Niet alle controles konden worden aangevraagd.');
+}
 function checkPrompts(name){
   const items=Object.entries(current.nodes||{}).filter(([key])=>!name||name===key);
   const output=[];
@@ -72,7 +82,7 @@ function simpleControls(){
   Object.keys(current.nodes||{}).forEach((name,i)=>{
     const card=cards[i];if(!card)return;
     const row=document.createElement('div');row.className='actions';
-    for(const [label,fn] of [['Controleren',()=>checkPrompts(name)],['Herstarten',()=>requestPower(name,'schedule_reboot')],['Uitschakelen',()=>requestPower(name,'schedule_shutdown')]]){
+    for(const [label,fn] of [['Controleren',()=>checkServers(name)],['Herstarten',()=>requestPower(name,'schedule_reboot')],['Uitschakelen',()=>requestPower(name,'schedule_shutdown')]]){
       const b=document.createElement('button');b.className='ghost';b.textContent=label;b.onclick=fn;row.append(b);
     }card.append(row);
   });
@@ -105,7 +115,7 @@ async function auth(){try{const a=await api('/api/auth');if(a.authenticated){csr
 $('login-form').addEventListener('submit',async ev=>{ev.preventDefault();try{const r=await api('/api/login',{password:$('password').value});csrf=r.csrf;$('password').value='';$('login-error').textContent='';$('login-layer').classList.add('hidden');await refresh();}catch(e){$('login-error').textContent=e.message;}});
 $('logout').addEventListener('click',async()=>{try{await api('/api/logout',{});}catch(e){}csrf='';$('login-layer').classList.remove('hidden');});
 $('refresh').addEventListener('click',refresh);
-$('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=$('action').value==='schedule_reboot'?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
+$('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=['schedule_reboot','schedule_shutdown'].includes($('action').value)?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':$('action').value==='file_inventory'?'Absolute directory (bijv. /var/lib/docker)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
 $('submit-request').addEventListener('click',async()=>{const action=$('action').value;try{await api('/api/requests',{node:$('node').value,action,target:targetActions.includes(action)?$('target').value.trim():'',reason:$('reason').value.trim()});$('reason').value='';await refresh();}catch(e){error(e.message);}});
 $('pending').addEventListener('click',async e=>{const b=e.target.closest('button[data-decision]');if(!b)return;const yes=b.dataset.decision==='approve';if(yes&&!confirm('Deze opdracht echt goedkeuren? De agent kan direct beginnen.'))return;try{await api('/api/requests/'+b.dataset.id+'/'+b.dataset.decision,{});await refresh();}catch(e){error(e.message);}});
 const prompts=[
@@ -138,7 +148,7 @@ function renderReleases(){
 $('release-request').addEventListener('click',async()=>{try{await api('/api/releases',{target:$('release-target').value.trim(),reason:'Dashboard releaseplan'});await refresh();}catch(e){error(e.message);}});
 $('release-plans').addEventListener('click',async e=>{const b=e.target.closest('[data-release]');if(!b)return;const r=(current.rollouts||[]).find(x=>x.id===b.dataset.release);if(!r)return;if(b.dataset.choice==='stop'&&!confirm('Stop de uitrol na de eventuele lopende stap?'))return;if(b.dataset.choice==='approve'&&!confirm('Controleer lokaal de ondertekende manifestchecksum. Installeer '+r.target+' op vier agents en de hub?'))return;try{await api('/api/releases/'+r.id+'/'+b.dataset.choice,{});await refresh();}catch(e){error(e.message);}});
 
-$('check-all').addEventListener('click',()=>checkPrompts(''));
+$('check-all').addEventListener('click',()=>checkServers(''));
 
 $('enroll-agent').addEventListener('click',async()=>{
   const b=$('enroll-agent');b.disabled=true;
