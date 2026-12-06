@@ -183,6 +183,18 @@ def snapshot(include_packages=True, previous_packages=None):
     return data
 
 
+def central_policy(p):
+    """Explicit local opt-in delegates bounded operational permissions to the hub.
+    Release signing, configured Compose paths and backup paths remain local."""
+    if p.get('central_management') is not True:
+        return p
+    names=[c['name'] for c in docker_status().get('containers',[]) if SAFE_NAME.fullmatch(c['name'])]
+    return {**p,'restart_containers':names,'log_containers':names,
+            'image_checks':names,'allow_apt_refresh':True,'allow_apt_upgrade':True,
+            'allow_network_diagnosis':True,'allow_reboot':True,
+            'allow_mount_recovery':True,'allow_lidarr_cache_cleanup':True}
+
+
 def policy():
     try:
         p = json.loads(POLICY_FILE.read_text())
@@ -190,7 +202,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -204,7 +216,7 @@ def redact_logs(text):
 
 
 def execute(action, target, current_policy=None):
-    p = current_policy if current_policy is not None else policy()
+    p = current_policy if current_policy is not None else central_policy(policy())
     if action == 'snapshot':
         return {'ok': True, 'summary': 'Status opnieuw opgevraagd', 'snapshot': snapshot()}
     if action in EXTRA_ACTIONS:
