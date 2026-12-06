@@ -1,6 +1,6 @@
 'use strict';
 let csrf = '';
-const targetActions=['restart_container','docker_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot'];
+const targetActions=['restart_container','docker_logs','docker_health_logs','docker_image_check','docker_update','service_status','service_restart','schedule_reboot','file_inventory','start_container','stop_container','schedule_shutdown'];
 let detailNode='';
 let current = {nodes:{}, jobs:[],events:[]};
 const $ = id => document.getElementById(id);
@@ -22,8 +22,8 @@ function renderInventory(){
   const q=$('docker-search').value.toLowerCase(), filter=$('docker-filter').value, sort=$('docker-sort').value;
   const rows=Object.entries(current.nodes||{}).flatMap(([name,n])=>(n.docker?.containers||[]).map(c=>({...c,node:name,offline:n.offline})));
   const issue=c=>c.state!=='running'||/unhealthy/i.test(c.status||'');
-  const shown=rows.filter(c=>[c.node,c.name,c.image].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
-  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
+  const shown=rows.filter(c=>[c.node,c.name,c.image,c.compose?.project,c.compose?.service].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
+  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Compose</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)} · ${esc(c.health||'onbekend')}${c.offline?' (verouderd)':''}</td><td>${esc(c.compose?.project||'—')} / ${esc(c.compose?.service||'—')}<details><summary>Details</summary>${esc(c.compose?.['project.working_dir']||'')} · ${esc(c.compose?.['project.config_files']||'')}<p>Afhankelijkheden: ${esc(c.compose?.depends_on||'onbekend')}</p><p>Netwerken: ${esc((c.networks||[]).join(', '))}</p></details></td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function renderDetail(){
   const n=current.nodes[detailNode]; $('server-detail').classList.toggle('hidden',!n); $('server-cards').classList.toggle('hidden',!!n); if(!n)return;
@@ -34,10 +34,61 @@ function renderAlerts(){
  $('alert-list').innerHTML=alerts.length?alerts.map(a=>`<p>${esc(a)}</p>`).join(''):'Geen acute meldingen in de ontvangen snapshots.';
 }
 function renderCapabilities(){ $('capabilities').innerHTML=`<h3>Hub ${esc(current.version||'onbekend')}</h3><p>Dashboardverbinding actief. Verwachte MCP-catalogus (geen bewijs dat ChatGPT alle tools heeft geladen):</p><ul>${(current.mcp_tools||[]).map(t=>`<li>${esc(t)}</li>`).join('')}</ul><p>Nieuwe acties vereisen lokale opt-in en dashboardgoedkeuring.</p>`; }
-function route(){const raw=location.hash.slice(1)||'overview'; const [page,encoded]=raw.split('/');const valid=['overview','servers','docker','requests','activity','prompts','settings','releases'];const active=valid.includes(page)?page:'overview';try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}for(const id of [...valid,'stats','alerts'])$(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));renderDetail();window.scrollTo(0,0);}
+function legacyRoute(){const raw=location.hash.slice(1)||'overview'; const [page,encoded]=raw.split('/');const valid=['overview','servers','docker','requests','activity','prompts','settings','releases'];const active=valid.includes(page)?page:'overview';try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}for(const id of [...valid,'stats','alerts'])$(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+active));renderDetail();window.scrollTo(0,0);}
 function renderAudit(){
   $('events').innerHTML=(current.events||[]).filter(e=>JSON.stringify(e).toLowerCase().includes($('audit-search').value.toLowerCase())).map(e=>`<div class="event"><div class="event-icon">${e.kind==='failed'?'!':e.kind==='completed'?'✓':'↳'}</div><div class="event-main"><strong>${esc(e.kind)} ${esc(e.node)}</strong><small>${esc(e.detail)}</small></div><span class="event-time">${time(e.at)}</span></div>`).join('') || '<div class="empty">Nog geen gebeurtenissen.</div>';
 }
+
+function route(){
+  const [page,encoded]=location.hash.slice(1).split('/');
+  const active=['servers','docker','requests','settings','releases','activity','network'].includes(page)?page:'overview';
+  for(const id of ['overview','servers','docker','requests','activity','prompts','settings','releases','stats','alerts','network']) $(id).classList.toggle('hidden',!(id===active||(active==='overview'&&['stats','servers','alerts'].includes(id))));
+  try{detailNode=active==='servers'&&encoded?decodeURIComponent(encoded):'';}catch{detailNode='';}
+  renderDetail();
+  document.querySelectorAll('.nav-item').forEach(a=>a.classList.toggle('selected',a.hash==='#'+(active==='servers'||active==='docker'?'overview':active)));
+}
+async function checkServers(name){
+  const entries=Object.entries(current.nodes||{}).filter(([key,n])=>(!name||name===key)&&!n.offline);
+  const result=await Promise.allSettled(entries.map(([node])=>api('/api/requests',{node,action:'snapshot',target:'',reason:'Actuele statuscontrole vanuit dashboard'})));
+  await refresh();
+  checkPrompts(name);
+  const note=document.createElement('p');
+  note.textContent=result.filter(x=>x.status==='fulfilled').length+' actuele controles aangevraagd; resultaten verschijnen na uitvoering door de agents. Prompts gebruiken de laatst ontvangen metingen.';
+  $('simple-prompts').prepend(note);
+  if(result.some(x=>x.status==='rejected'))error('Niet alle controles konden worden aangevraagd.');
+}
+function checkPrompts(name){
+  const items=Object.entries(current.nodes||{}).filter(([key])=>!name||name===key);
+  const output=[];
+  for(const [key,n] of items){
+    const issues=[];
+    if(n.offline) issues.push('offline heartbeat');
+    if(n.disk?.total&&n.disk.free/n.disk.total<.15)issues.push('onvoldoende vrije schijfruimte');
+    if(n.diagnostics?.expected_mounts?.some(m=>!String(n.diagnostics.mounts||'').split('\n').some(l=>l.split(/\s+/)[0]===m.target)))issues.push('ontbrekende NAS-koppeling');
+    for(const c of n.docker?.containers||[])if(c.state==='restarting'||/unhealthy/i.test(c.status||''))issues.push(c.name+' '+c.status);
+    if(n.packages?.count)issues.push(n.packages.count+' gecachete pakketupdates');
+    output.push('Controleer '+key+' via CodePug Homelab. '+(issues.length?'Onderzoek: '+issues.join('; ')+'. ':'Controleer de algemene gezondheid. ')+'Verifieer actuele metingen, stel veilig onderhoud voor en voer wijzigingen alleen na goedkeuring uit.');
+  }
+  $('simple-prompts').replaceChildren(...output.map(prompt=>{
+    const p=document.createElement('p'), b=document.createElement('button'), a=document.createElement('a');
+    p.textContent=prompt+' ';b.className='ghost';b.textContent='Kopieer prompt';b.onclick=async()=>{try{await navigator.clipboard.writeText(prompt);b.textContent='Gekopieerd';}catch{error('Kopiëren mislukt');}};
+    a.href='https://chatgpt.com/';a.target='_blank';a.rel='noopener noreferrer';a.textContent=' ChatGPT openen';p.append(b,a);return p;
+  }));
+}
+async function requestPower(name,action){
+  try{await api('/api/requests',{node:name,action,target:'5',reason:'Dashboard server power'});location.hash='requests';await refresh();}catch(e){error(e.message);}
+}
+function simpleControls(){
+  const cards=$('server-cards').querySelectorAll('article');
+  Object.keys(current.nodes||{}).forEach((name,i)=>{
+    const card=cards[i];if(!card)return;
+    const row=document.createElement('div');row.className='actions';
+    for(const [label,fn] of [['Controleren',()=>checkServers(name)],['Herstarten',()=>requestPower(name,'schedule_reboot')],['Uitschakelen',()=>requestPower(name,'schedule_shutdown')]]){
+      const b=document.createElement('button');b.className='ghost';b.textContent=label;b.onclick=fn;row.append(b);
+    }card.append(row);
+  });
+}
+
 function render(){
   const nodes=Object.entries(current.nodes || {}); const online=nodes.filter(([,n])=>!n.offline);
   const containers=online.flatMap(([,n])=>n.docker?.containers||[]);
@@ -50,7 +101,7 @@ function render(){
     const mu=pct(mm.total-mm.available,mm.total),du=pct(dd.total-dd.free,dd.total);
     return `<article class="server-card ${n.offline?'offline':''}"><div class="server-head"><div class="server-name"><button class="linkbtn" data-server="${esc(name)}">${esc(name)}</button></div><span class="pill ${n.offline?'bad':(c.some(x=>/unhealthy/i.test(x.status))?'warn':'')}">${n.offline?'Offline':'● Online'}</span></div><div class="server-sub">${esc(n.platform||'Linux')+' · agent '+esc(n.agent_version||'1.0 / onbekend')} · ${ago(n.last_seen)}</div><div class="metric-row"><div><div class="metric-head"><span>RAM</span><b>${mu}%</b></div><progress class="meter ${mu>85?'warning':''}" max="100" value="${mu}"></progress></div><div><div class="metric-head"><span>Opslag</span><b>${du}%</b></div><progress class="meter ${du>85?'warning':''}" max="100" value="${du}"></progress></div></div><div class="server-footer"><span>◫ Docker ${running}/${c.length} actief</span><span>↑ ${n.packages?.count??'?'} updates*</span></div></article>`;
   }).join('') || '<div class="empty">Nog geen servers geconfigureerd.</div>';
-  renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
+  simpleControls(); renderProfiles(); renderPlans(); renderNetwork(); renderInventory(); renderDetail(); renderAlerts(); renderCapabilities(); renderReleases();
   const nodeSelect=$('node'),sel=nodeSelect.value; nodeSelect.innerHTML=nodes.map(([name])=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
   if(current.nodes[sel]) nodeSelect.value=sel;
   const pending=(current.jobs||[]).filter(j=>j.status==='pending');
@@ -65,7 +116,7 @@ async function auth(){try{const a=await api('/api/auth');if(a.authenticated){csr
 $('login-form').addEventListener('submit',async ev=>{ev.preventDefault();try{const r=await api('/api/login',{password:$('password').value});csrf=r.csrf;$('password').value='';$('login-error').textContent='';$('login-layer').classList.add('hidden');await refresh();}catch(e){$('login-error').textContent=e.message;}});
 $('logout').addEventListener('click',async()=>{try{await api('/api/logout',{});}catch(e){}csrf='';$('login-layer').classList.remove('hidden');});
 $('refresh').addEventListener('click',refresh);
-$('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=$('action').value==='schedule_reboot'?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
+$('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=['schedule_reboot','schedule_shutdown'].includes($('action').value)?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':$('action').value==='file_inventory'?'Absolute directory (bijv. /var/lib/docker)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
 $('submit-request').addEventListener('click',async()=>{const action=$('action').value;try{await api('/api/requests',{node:$('node').value,action,target:targetActions.includes(action)?$('target').value.trim():'',reason:$('reason').value.trim()});$('reason').value='';await refresh();}catch(e){error(e.message);}});
 $('pending').addEventListener('click',async e=>{const b=e.target.closest('button[data-decision]');if(!b)return;const yes=b.dataset.decision==='approve';if(yes&&!confirm('Deze opdracht echt goedkeuren? De agent kan direct beginnen.'))return;try{await api('/api/requests/'+b.dataset.id+'/'+b.dataset.decision,{});await refresh();}catch(e){error(e.message);}});
 const prompts=[
@@ -97,3 +148,93 @@ function renderReleases(){
 }
 $('release-request').addEventListener('click',async()=>{try{await api('/api/releases',{target:$('release-target').value.trim(),reason:'Dashboard releaseplan'});await refresh();}catch(e){error(e.message);}});
 $('release-plans').addEventListener('click',async e=>{const b=e.target.closest('[data-release]');if(!b)return;const r=(current.rollouts||[]).find(x=>x.id===b.dataset.release);if(!r)return;if(b.dataset.choice==='stop'&&!confirm('Stop de uitrol na de eventuele lopende stap?'))return;if(b.dataset.choice==='approve'&&!confirm('Controleer lokaal de ondertekende manifestchecksum. Installeer '+r.target+' op vier agents en de hub?'))return;try{await api('/api/releases/'+r.id+'/'+b.dataset.choice,{});await refresh();}catch(e){error(e.message);}});
+
+$('check-all').addEventListener('click',()=>checkServers(''));
+
+$('enroll-agent').addEventListener('click',async()=>{
+  const b=$('enroll-agent');b.disabled=true;
+  try{
+    if(location.protocol!=='https:')throw new Error('Gebruik het HTTPS-dashboard voor registratie');
+    const r=await api('/api/enroll',{node:$('enroll-node').value.trim(),device_id:$('enroll-device').value,role:$('enroll-role').value,origin:location.origin});
+    const url=URL.createObjectURL(new Blob([r.installer],{type:'text/x-python'}));
+    const a=document.createElement('a');a.href=url;a.download='install-'+r.node+'.py';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    $('enroll-node').value='';await refresh();
+  }catch(e){error(e.message);}finally{b.disabled=false;}
+});
+
+function renderNetwork(){
+ const devices=current.devices||[];
+ const sync=document.createElement('p');
+ sync.textContent=(current.netalertx||[]).map(x=>x.instance+': '+(x.ok?'Gesynchroniseerd ('+x.count+' apparaten)':'Synchronisatie mislukt; vorige gegevens behouden')).join(' · ')||'NetAlertX: niet geconfigureerd of nog geen synchronisatie';
+ const select=$('enroll-device'),selected=select.value;
+ select.replaceChildren(new Option('Nieuw apparaat',''),...devices.filter(d=>!d.ignored).map(d=>new Option(d.label,d.id)));
+ if([...select.options].some(o=>o.value===selected))select.value=selected;
+ const rows=devices.map(d=>{
+   const card=document.createElement('article');card.className='panel';
+   const heading=document.createElement('h3');heading.textContent=d.label;
+   const info=document.createElement('p');info.textContent=[d.ip,d.mac,d.seen_at?'Gezien '+time(d.seen_at):'Geen netwerkmeting',d.source].filter(Boolean).join(' · ');
+   const agents=document.createElement('p');agents.textContent='Agents: '+((d.agents||[]).map(a=>a.node+' ('+a.role+')').join(', ')||'Geen');
+   const name=document.createElement('input');name.value=d.label;name.maxLength=100;name.setAttribute('aria-label','Apparaatnaam');
+   const kind=document.createElement('select');for(const k of ['unknown','linux','nas','router','switch','windows','other'])kind.add(new Option(k,k));kind.value=d.kind;
+   const candidate=document.createElement('input');candidate.type='checkbox';candidate.checked=!!d.candidate;
+   const ignored=document.createElement('input');ignored.type='checkbox';ignored.checked=!!d.ignored;
+   const cLabel=document.createElement('label');cLabel.append(candidate,' Geschikt voor agent ');
+   const iLabel=document.createElement('label');iLabel.append(ignored,' Negeren ');
+   const save=document.createElement('button');save.className='ghost';save.textContent='Opslaan';
+   save.onclick=async()=>{try{await api('/api/devices/update',{id:d.id,label:name.value,kind:kind.value,candidate:candidate.checked,ignored:ignored.checked});await refresh();}catch(e){error(e.message);}};
+   const link=document.createElement('select');link.add(new Option('Bestaande agent koppelen',''));for(const node of Object.keys(current.nodes||{}))link.add(new Option(node,node));
+   const role=document.createElement('select');for(const k of ['linux','nas','monitor','service'])role.add(new Option(k,k));
+   const attach=document.createElement('button');attach.className='ghost';attach.textContent='Koppelen';attach.onclick=async()=>{if(!link.value)return;try{await api('/api/devices/link',{id:d.id,node:link.value,role:role.value});await refresh();}catch(e){error(e.message);}};
+   const observations=document.createElement('div');
+   for(const x of d.netalertx||[]){
+     const p=document.createElement('p');
+     p.textContent=['NetAlertX: '+x.instance,x.name,x.ip,x.vendor,x.kind,x.status,'Import: '+new Date(x.synced_at*1000).toLocaleString()].filter(Boolean).join(' · ');
+     observations.append(p);
+   }
+   card.append(heading,info,observations,agents,name,kind,cLabel,iLabel,save,document.createElement('hr'),link,role,attach);
+   const hardware=(d.agents||[]).flatMap(a=>(current.nodes?.[a.node]?.wol_interfaces||[]));
+   if(hardware.length){
+     const p=document.createElement('p');
+     p.textContent='WoL hardware: '+hardware.map(x=>x.interface+': '+(x.magic_enabled?'actief':x.magic_supported?'ondersteund, niet actief':'niet ondersteund')).join(', ');
+     card.append(p);
+   }
+   const senders=Object.entries(current.nodes||{}).filter(([node,n])=>!n.offline&&(n.wol_targets||[]).includes(d.mac)&&['standard','extended'].includes(current.profiles?.[node]));
+   const online=(d.agents||[]).some(a=>current.nodes?.[a.node]&&!current.nodes[a.node].offline);
+   if(!d.ignored&&!online&&senders.length){
+     const sender=document.createElement('select');
+     for(const [node] of senders)sender.add(new Option(node,node));
+     const wake=document.createElement('button');wake.className='ghost';wake.textContent='Wake-on-LAN aanvragen';
+     wake.onclick=async()=>{wake.disabled=true;try{await api('/api/requests',{node:sender.value,action:'wake_on_lan',target:d.mac,reason:'Inschakelen '+d.label});await refresh();}catch(e){error(e.message);}finally{wake.disabled=false;}};
+     card.append(sender,wake);
+   }
+   return card;
+ });
+ $('network-devices').replaceChildren(sync,...rows);
+}
+
+function renderProfiles(){
+ const root=$('server-profiles');
+ root.replaceChildren(...Object.entries(current.nodes||{}).map(([name,n])=>{
+  const row=document.createElement('p'),label=document.createElement('strong'),sel=document.createElement('select'),save=document.createElement('button');
+  label.textContent=name+' ';for(const [v,t] of [['read','Alleen uitlezen'],['standard','Standaard beheer'],['extended','Uitgebreid beheer']])sel.add(new Option(t,v));
+  sel.value=current.profiles?.[name]||'read';save.textContent='Opslaan';save.className='ghost';
+  save.onclick=async()=>{if(!confirm('Beheerprofiel aanpassen voor '+name+'? Dit bepaalt welke opdrachten zonder extra goedkeuring mogen starten.'))return;try{await api('/api/profiles',{node:name,profile:sel.value});await refresh();}catch(e){error(e.message);}};
+  row.append(label,sel,save);return row;
+ }));
+}
+function renderPlans(){
+ const root=$('maintenance-plans');
+ root.replaceChildren(...(current.plans||[]).map(plan=>{
+  const card=document.createElement('div');card.className='panel';
+  const heading=document.createElement('h4');heading.textContent=plan.node+' · '+plan.status;
+  const reason=document.createElement('p');reason.textContent=plan.reason;
+  const steps=document.createElement('ol');
+  for(const step of plan.steps||[]){const li=document.createElement('li');li.textContent=step.action+' '+step.target+' — '+step.status;steps.append(li);}
+  card.append(heading,reason,steps);
+  if(plan.status==='pending')for(const [choice,label] of [['approve','Plan goedkeuren'],['deny','Weigeren']]){
+    const b=document.createElement('button');b.className='ghost';b.textContent=label;
+    b.onclick=async()=>{if(choice==='approve'&&!confirm('Alle getoonde stappen in dit plan toestaan?'))return;try{await api('/api/plans/'+plan.id+'/'+choice,{});await refresh();}catch(e){error(e.message);}};
+    card.append(b);
+  }return card;
+ }));
+}

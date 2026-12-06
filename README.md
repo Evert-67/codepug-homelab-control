@@ -1,3 +1,34 @@
+# CodePug Homelab Control 1.4.0 — release candidate
+
+**Status:** development candidate; release assets are unsigned until the owner signs the manifest. Do not deploy unsigned assets as a trusted release.
+
+## 1.4 capabilities
+- Approved Docker healthcheck log retrieval (maximum five entries; existing local container-log rights apply, best-effort redaction).
+- Docker health status, Compose project/service, configured paths (local opt-in: docker_compose_paths), network membership and dependency labels (where available; read-only).
+- Actual agent snapshot requests from the dashboard, per server or for all online agents.
+- Per-agent management profiles (read, standard, extended) and approved sequential plans.
+- Personal Linux/systemd enrollment installer; existing installations are refused.
+- Dynamic filesystem inventory and Docker mount discovery; metadata scans are bounded and exclude protected paths.
+- Optional NetAlertX import, multiple configured instances, and authorized Wake-on-LAN.
+- Verified single-file copying between locally authorized storage roots; original retained, no overwrite. Automated deletion/move is NOT enabled.
+
+## Configuration and upgrade
+See UPGRADE.md for the 1.3 to 1.4 upgrade and preservation/rollback procedure. See RELEASE-MANAGEMENT.md for the signing protocol. Existing agents must use the signed update path; do not run bootstrap again.
+
+The hub accepts deployment-owned environment variables:
+- HUB_AGENT_NODE: registered hub host; legacy default EB-UBU-HOME.
+- DISCOVERY_AGENTS: comma-separated authorized observer agent names.
+- DISCOVERY_NETWORKS: comma-separated authorized IPv4 CIDRs, prefix length at least 16.
+- NETALERTX_INSTANCES_JSON: optional JSON array of name, url (API origin), token and allow_http (explicit opt-in for cleartext). Prefer HTTPS; never commit credentials.
+
+Agent policy is local, in /etc/codepug-agent/allowlist.json. Optional keys: central_management (explicit opt-in), network_discovery, mount_recovery_paths (authorized fstab targets), wol_targets (MAC to broadcast mapping), file_transfer_roots (entries with path, mount, source, read and write). All require owner configuration; discovery alone grants no permission. Copying is limited to five minutes and filesystems supporting safe hard-link publication. No source deletion is supported. Existing local policies remain unchanged.
+
+Hardware WoL, real NAS compatibility, NetAlertX live API compatibility, and browser behavior require deployment validation. The historical updater protocol uses fixed signed asset paths; updater changes require a separate controlled local upgrade. A green CI run does not establish production readiness.
+
+---
+
+## Historical 1.3 documentation
+
 # Release 1.3.0
 
 Zie **UPGRADE.md** voor de upgrade en **RELEASE-MANAGEMENT.md** voor private GitHub, TLS, signing en centrale uitrol. Zie **docs/UPGRADE-v1.2.md** voor geërfde onderhoudsrechten. Onderstaande oorspronkelijke installatiehandleiding blijft als achtergrond beschikbaar.

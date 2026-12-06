@@ -9,15 +9,19 @@ import subprocess
 import time
 import tempfile
 import stat
+import heapq
+import hashlib
+import socket
+import ipaddress
 from pathlib import Path
 from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 
 NODE = os.environ.get('CP_NODE', platform.node())
-HUB = os.environ.get('CP_HUB', 'http://192.168.2.20:8780').rstrip('/')
+HUB = os.environ.get('CP_HUB', '').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 UPDATER_ROOT = Path('/var/lib/codepug-updater')
 QUEUE = UPDATER_ROOT / 'job.json'
 try:
@@ -95,15 +99,28 @@ def memory():
 
 
 def docker_status():
-    r = proc(['docker', 'ps', '-a', '--format', '{{json .}}'], timeout=12, limit=None)
+    compose_keys = ('project','service','depends_on')
+    if policy().get('docker_compose_paths') is True:
+        compose_keys += ('project.working_dir','project.config_files')
+    # Query specific labels individually: Docker's comma-separated Labels field
+    # is ambiguous when a dependency or config-file label contains commas.
+    fields = ['"'+key+'":{{json .'+key+'}}' for key in ('Names','Image','State','Status','Networks')]
+    fields += ['"'+key+'":{{json (.Label "com.docker.compose.'+key+'")}}' for key in compose_keys]
+    r = proc(['docker', 'ps', '-a', '--format', '{'+','.join(fields)+'}'], timeout=12, limit=None)
     if not r['ok']:
         return {'error': r.get('stderr') or r['output'][-300:], 'containers': []}
     out = []
     for line in r['output'].splitlines():
         try:
             val = json.loads(line)
+            labels = {key: val[key][:500] for key in compose_keys if isinstance(val.get(key),str) and val[key]}
+            status = str(val.get('Status', ''))
+            health = re.search(r'\((healthy|unhealthy|health: starting)\)', status)
             out.append({'name': val.get('Names', ''), 'image': val.get('Image', ''),
-                        'state': val.get('State', ''), 'status': val.get('Status', '')})
+                        'state': val.get('State', ''), 'status': status,
+                        'health': health[1].removeprefix('health: ') if health else 'unknown',
+                        'networks': str(val.get('Networks') or '').split(',')[:32] if val.get('Networks') else [],
+                        'compose': {key: labels[key] for key in ('project','service','project.working_dir','project.config_files','depends_on') if key in labels}})
         except json.JSONDecodeError:
             continue
     return {'containers': out[:150], 'count': len(out), 'truncated': len(out) > 150}
@@ -123,6 +140,97 @@ def apt_packages():
             'error': '' if r['ok'] else r.get('stderr') or r['output'][-250:]}
 
 
+
+def network_neighbors():
+    """Passive IPv4 neighbor cache from the designated LAN observer."""
+    if policy().get('network_discovery') is not True: return []
+    r=proc(['ip','-j','-4','neigh','show'],timeout=5,limit=None)
+    if not r['ok']: return []
+    try:
+        return [{'ip':x.get('dst',''),'mac':x.get('lladdr','')} for x in json.loads(r['output']) if x.get('lladdr') and not set(x.get('state',[])) & {'FAILED','INCOMPLETE'}][:256]
+    except (ValueError,TypeError,AttributeError): return []
+
+
+def diagnostic_snapshot():
+    """Bounded, read-only host measurements. No environment or credentials."""
+    mounts = proc(['findmnt','-rn','-t','cifs,nfs,nfs4','-o','TARGET,SOURCE,FSTYPE'], timeout=8, limit=12000)
+    expected = []
+    try:
+        for line in Path('/etc/fstab').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and not line.lstrip().startswith('#') and fields[2] in ('cifs','nfs','nfs4'):
+                expected.append({'source':fields[0], 'target':fields[1], 'type':fields[2]})
+    except OSError:
+        pass
+    inventory = []
+    for c in docker_status().get('containers', [])[:40]:
+        name = c['name']
+        if not SAFE_NAME.fullmatch(name):
+            continue
+        r = proc(['docker','inspect','--format','{{json .Mounts}}','--',name],timeout=5,limit=None)
+        try:
+            if r['ok']:
+                inventory.append({'name':name,'mounts':[{k:m.get(k) for k in ('Source','Destination','Type','RW')} for m in json.loads(r['output'])]})
+        except (ValueError,TypeError):
+            pass
+    usage = []
+    paths=sorted({m['Source'] for c in inventory for m in c['mounts'] if isinstance(m.get('Source'),str) and m['Source'].startswith('/') and not private_path(m['Source'])})
+    for path in paths[:5]:
+        if Path(path).is_dir():
+            r = proc(['du','-sxB1','--',path], timeout=10)
+            usage.append({'path':path,'ok':r['ok'],'output':r['output'][:1000]})
+    return {'measured_at':int(time.time()),'mounts':mounts['output'],'expected_mounts':expected,'docker_mounts':inventory,'disk_usage':usage,'storage':storage_inventory()}
+
+
+def valid_wol_mac(mac):
+    return bool(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac)) and mac!='00:00:00:00:00:00' and not int(mac[:2],16)&1
+
+
+def wol_targets(p):
+    # Local owner explicitly chooses MAC and broadcast address, never remote input.
+    raw=p.get('wol_targets')
+    if not isinstance(raw,dict): return {}
+    result={}
+    for mac,broadcast in raw.items():
+        if not isinstance(mac,str) or not valid_wol_mac(mac) or not isinstance(broadcast,str): continue
+        try:
+            ip=ipaddress.IPv4Address(broadcast)
+            if ip.is_multicast or ip.is_loopback or ip.is_unspecified: continue
+        except ValueError: continue
+        result[mac]=str(ip)
+    return result
+
+
+def wol_interfaces():
+    result=[]
+    if not shutil.which('ethtool'): return result
+    for interface in sorted(Path('/sys/class/net').glob('*'))[:32]:
+        if not (interface/'device').exists() or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',interface.name): continue
+        try: mac=(interface/'address').read_text().strip().lower()
+        except OSError: continue
+        if not valid_wol_mac(mac): continue
+        r=proc(['ethtool',interface.name],timeout=2)
+        supports=re.search(r'^\s*Supports Wake-on:\s*([a-z]+)',r['output'],re.M)
+        enabled=re.search(r'^\s*Wake-on:\s*([a-z]+)',r['output'],re.M)
+        if supports:
+            result.append({'interface':interface.name,'mac':mac,'magic_supported':'g' in supports[1],'magic_enabled':bool(enabled and 'g' in enabled[1])})
+    return result
+
+
+def wake_device(mac,p):
+    targets=wol_targets(p)
+    if mac not in targets: return {'ok':False,'summary':'Wake-on-LAN target not locally authorized'}
+    packet=b'\xff'*6+bytes.fromhex(mac.replace(':',''))*16
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+            sock.settimeout(3)
+            sock.sendto(packet,(targets[mac],9))
+    except OSError:
+        return {'ok':False,'summary':'Wake-on-LAN packet could not be sent'}
+    return {'ok':True,'summary':'Magic packet sent; device startup not yet verified'}
+
+
 def snapshot(include_packages=True, previous_packages=None):
     drive = shutil.disk_usage('/')
     try:
@@ -137,7 +245,24 @@ def snapshot(include_packages=True, previous_packages=None):
             'memory': memory(), 'disk': {'total': drive.total, 'free': drive.free},
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
+    data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
+    data['network_neighbors'] = network_neighbors()
+    data['storage'] = storage_inventory()
+    data['wol_targets'] = sorted(wol_targets(policy()))
+    data['wol_interfaces'] = wol_interfaces() if include_packages else []
     return data
+
+
+def central_policy(p):
+    """Explicit local opt-in delegates bounded operational permissions to the hub.
+    Release signing, configured Compose paths and backup paths remain local."""
+    if p.get('central_management') is not True:
+        return p
+    names=[c['name'] for c in docker_status().get('containers',[]) if SAFE_NAME.fullmatch(c['name'])]
+    return {**p,'restart_containers':names,'log_containers':names,
+            'image_checks':names,'allow_apt_refresh':True,'allow_apt_upgrade':True,
+            'allow_network_diagnosis':True,'allow_reboot':True,
+            'allow_mount_recovery':True,'allow_lidarr_cache_cleanup':True}
 
 
 def policy():
@@ -147,7 +272,7 @@ def policy():
                 'allow_apt_refresh': p.get('allow_apt_refresh') is True,
                 'allow_apt_upgrade': p.get('allow_apt_upgrade') is True,
                 'restart_containers': [str(x) for x in p.get('restart_containers', [])] if isinstance(p.get('restart_containers'),list) else [],
-                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates')}}
+                **{k:p.get(k) for k in ('image_checks','compose_updates','services','allow_network_diagnosis','allow_reboot','backup_paths','allow_release_updates','allow_mount_recovery','allow_lidarr_cache_cleanup','central_management','network_discovery','mount_recovery_paths','wol_targets','file_transfer_roots','docker_compose_paths')}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'allow_apt_refresh': False, 'allow_apt_upgrade': False,
                 'restart_containers': []}
@@ -161,7 +286,7 @@ def redact_logs(text):
 
 
 def execute(action, target, current_policy=None):
-    p = current_policy if current_policy is not None else policy()
+    p = current_policy if current_policy is not None else central_policy(policy())
     if action == 'snapshot':
         return {'ok': True, 'summary': 'Status opnieuw opgevraagd', 'snapshot': snapshot()}
     if action in EXTRA_ACTIONS:
@@ -170,6 +295,18 @@ def execute(action, target, current_policy=None):
         result = proc(['docker', 'logs', '--tail', '100', '--timestamps', '--', target], timeout=15)
         result['output'] = redact_logs(result['output'])
         result.pop('stderr', None)
+    elif action == 'docker_health_logs' and SAFE_NAME.fullmatch(target) and target in p.get('log_containers', []):
+        result = proc(['docker','inspect','--format','{{json .State.Health}}','--',target], timeout=15, limit=None)
+        if result['ok']:
+            try:
+                health = json.loads(result['output'])
+                entries = (health or {}).get('Log', [])[-5:]
+                result['output'] = json.dumps([{'Start':e.get('Start'), 'End':e.get('End'), 'ExitCode':e.get('ExitCode'), 'Output':redact_logs(str(e.get('Output','')))[:1000]} for e in entries], ensure_ascii=False)
+            except (ValueError, TypeError, AttributeError):
+                result = {'ok':False,'output':'Ongeldige healthcheck-uitvoer'}
+        else:
+            result['output'] = 'Docker healthcheck kon niet worden gelezen'
+        result.pop('stderr',None)
     elif action == 'apt_simulate':
         result = proc(['apt-get', '-s', 'upgrade'], timeout=120)
     elif action == 'apt_refresh' and p.get('allow_apt_refresh'):
@@ -188,7 +325,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('file_copy','wake_on_lan','file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -220,9 +357,222 @@ def maintenance_backup(p, extra=()):
         return {'ok':False,'summary':'Configuratieback-up mislukt','output':str(e)[:300]}
 
 
+# Filesystem discovery is dynamic; never assume a hostname or container name.
+PSEUDO_FS = {'proc','sysfs','devtmpfs','devpts','tmpfs','cgroup','cgroup2','securityfs','debugfs','tracefs','pstore','mqueue','hugetlbfs','configfs','fusectl','autofs','nsfs','bpf','ramfs'}
+REMOTE_FS = {'cifs','smb3','nfs','nfs4','sshfs','fuse.sshfs','9p','ceph','glusterfs'}
+PRIVATE_ROOTS = ('/proc','/sys','/dev','/run','/etc','/root','/home','/var/lib/codepug-updater','/opt/codepug-agent','/opt/codepug-updater')
+
+def private_path(path):
+    return any(path==x or path.startswith(x+'/') for x in PRIVATE_ROOTS)
+
+def storage_inventory():
+    r=proc(['findmnt','-J','-l','-o','TARGET,FSTYPE,SIZE,USED,AVAIL','-b'],timeout=8,limit=None)
+    if not r['ok']: return []
+    try:
+        return [{'path':m['target'],'type':m['fstype'],'remote':m['fstype'] in REMOTE_FS,
+                 **{k:m.get(k) for k in ('size','used','avail')}}
+                for m in json.loads(r['output']).get('filesystems',[])
+                if m.get('fstype') not in PSEUDO_FS and isinstance(m.get('target'),str)
+                and not private_path(m['target'])][:256]
+    except (ValueError,TypeError,KeyError): return []
+
+def file_inventory(target):
+    """Bounded metadata scan of an absolute directory, without file contents."""
+    root=Path(target)
+    if not root.is_absolute() or str(root)!=target or '..' in root.parts or private_path(target):
+        return {'ok':False,'summary':'Ongeldige of beschermde directory'}
+    try:
+        if root.resolve()!=root or not root.is_dir(): raise ValueError()
+        device=root.stat().st_dev
+    except (OSError,ValueError):
+        return {'ok':False,'summary':'Map ontbreekt of is een symlink'}
+    started=time.monotonic()
+    count=0; total=0; largest=[]; incomplete=False; errors=0; directories={}
+    mount_paths={m['path'] for m in storage_inventory()}
+    def walk_error(exc):
+        nonlocal errors
+        errors+=1
+    # fwalk uses directory descriptors and does not follow directory symlinks.
+    for directory,dirs,files,fd in os.fwalk(root,topdown=True,onerror=walk_error,follow_symlinks=False):
+        if count>=50000 or time.monotonic()-started>15:
+            incomplete=True;break
+        for name in list(dirs):
+            p=os.path.join(directory,name)
+            try:
+                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if private_path(p) or p in mount_paths or info.st_dev!=device or not stat.S_ISDIR(info.st_mode):
+                    dirs.remove(name)
+            except OSError:
+                dirs.remove(name);errors+=1
+        for name in files:
+            count+=1
+            if count>50000 or time.monotonic()-started>15:
+                incomplete=True;break
+            try:
+                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if info.st_dev!=device or not stat.S_ISREG(info.st_mode): continue
+                relative=Path(directory,name).relative_to(root)
+                total+=info.st_size
+                top=relative.parts[0] if len(relative.parts)>1 else '.'
+                directories[top]=directories.get(top,0)+info.st_size
+                item=(info.st_size,str(relative)[:500])
+                if len(largest)<30: heapq.heappush(largest,item)
+                elif item>largest[0]: heapq.heapreplace(largest,item)
+            except OSError: errors+=1
+        if incomplete: break
+    return {'ok':True,'summary':'Bestandsinventarisatie (alleen metadata)','root':str(root),
+            'entries_examined':count,'logical_bytes':total,'partial':incomplete or bool(errors),
+            'errors':errors,'largest':[{'bytes':n,'relative_path':p} for n,p in sorted(largest,reverse=True)],
+            'directories':[{'relative_path':p,'bytes':n} for p,n in sorted(directories.items(),key=lambda x:x[1],reverse=True)[:30]]}
+
+
+def transfer_path(path,p,role):
+    """Only locally configured roots on the expected mounted filesystem."""
+    if not isinstance(path,str) or len(path)>1024 or any(ord(x)<32 for x in path):
+        raise ValueError('Invalid path')
+    q=Path(path)
+    if not q.is_absolute() or str(q)!=path or '..' in q.parts or private_path(path) or q.resolve()!=q:
+        raise ValueError('Protected or noncanonical path')
+    roots=p.get('file_transfer_roots')
+    if not isinstance(roots,list): raise ValueError('No transfer roots')
+    for cfg in roots:
+        if not isinstance(cfg,dict) or cfg.get(role) is not True: continue
+        base=Path(str(cfg.get('path','')))
+        mount=Path(str(cfg.get('mount','')))
+        if not base.is_absolute() or not mount.is_absolute() or base==Path('/') or base.resolve()!=base or mount.resolve()!=mount: continue
+        if not q.is_relative_to(base) or q==base or not base.is_relative_to(mount): continue
+        if not os.path.ismount(mount): continue
+        expected=cfg.get('source')
+        actual=proc(['findmnt','-rn','-M',str(mount),'-o','SOURCE'],timeout=5)
+        if not isinstance(expected,str) or not expected or not actual['ok'] or actual['output'].strip()!=expected: continue
+        if q.parent.stat().st_dev!=base.stat().st_dev or base.stat().st_dev!=mount.stat().st_dev: continue
+        return q
+    raise ValueError('Path or expected mount not locally authorized')
+
+
+def copy_verified(target,p):
+    """Copy one regular file, verify both copies, publish without replacement.
+    Never delete or rename the source. Never execute a shell.
+    """
+    temp=None; parentfd=None; sourcefd=None
+    started=time.monotonic()
+    try:
+        spec=json.loads(target)
+        if not isinstance(spec,dict) or set(spec)!={'source','destination'}: raise ValueError('Invalid copy request')
+        src=transfer_path(spec['source'],p,'read')
+        dst=transfer_path(spec['destination'],p,'write')
+        if src==dst: raise ValueError('Identical paths')
+        sourcefd=os.open(src,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        initial=os.fstat(sourcefd)
+        if not stat.S_ISREG(initial.st_mode): raise ValueError('Only regular files')
+        parentfd=os.open(dst.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        if os.fstatvfs(parentfd).f_bavail*os.fstatvfs(parentfd).f_frsize<initial.st_size+16*1024*1024:
+            raise ValueError('Insufficient destination space')
+        try: os.stat(dst.name,dir_fd=parentfd,follow_symlinks=False)
+        except FileNotFoundError: pass
+        else: raise ValueError('Destination already exists')
+        temp='.codepug-copy-'+os.urandom(16).hex()
+        outfd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=parentfd)
+        def digest_stream(stream,output=None):
+            h=hashlib.sha256(); size=0
+            while True:
+                if time.monotonic()-started>300: raise ValueError('Copy verification time limit')
+                block=stream.read(1024*1024)
+                if not block: break
+                size+=len(block)
+                if size>initial.st_size: raise ValueError('Source size changed')
+                h.update(block)
+                if output is not None: output.write(block)
+            return size,h.hexdigest()
+        with os.fdopen(outfd,'wb') as output, os.fdopen(os.dup(sourcefd),'rb') as source:
+            copied=digest_stream(source,output)
+            output.flush();os.fsync(output.fileno())
+        with os.fdopen(os.open(temp,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parentfd),'rb') as check:
+            verified=digest_stream(check)
+        os.lseek(sourcefd,0,os.SEEK_SET)
+        with os.fdopen(os.dup(sourcefd),'rb') as source: rechecked=digest_stream(source)
+        end=os.fstat(sourcefd)
+        if copied!=verified or copied!=rechecked or copied[0]!=initial.st_size or (initial.st_size,initial.st_mtime_ns,initial.st_ctime_ns)!=(end.st_size,end.st_mtime_ns,end.st_ctime_ns):
+            raise ValueError('Verification failed or source modified')
+        # Hard-link publication is atomic and refuses an existing destination.
+        # Filesystems without this primitive fail closed.
+        os.link(temp,dst.name,src_dir_fd=parentfd,dst_dir_fd=parentfd,follow_symlinks=False)
+        os.unlink(temp,dir_fd=parentfd);temp=None
+        os.fsync(parentfd)
+        return {'ok':True,'summary':'Verified copy created; original retained','bytes':copied[0],'sha256':copied[1]}
+    except (OSError,ValueError,TypeError,KeyError):
+        return {'ok':False,'summary':'Copy refused or failed; original retained; check destination before retry'}
+    finally:
+        if temp is not None and parentfd is not None:
+            try: os.unlink(temp,dir_fd=parentfd)
+            except OSError: pass
+        for fd in (sourcefd,parentfd):
+            if fd is not None: os.close(fd)
+
+
 def extra_execute(action, target, p):
     deny = {'ok':False,'summary':'Geblokkeerd door lokale agent-allowlist','output':''}
     valid = bool(SAFE_NAME.fullmatch(target))
+
+
+    if action == 'file_copy':
+        return copy_verified(target,p)
+    if action == 'wake_on_lan':
+        return wake_device(target,p)
+    if action == 'file_inventory':
+        return file_inventory(target)
+    if action == 'disk_diagnosis' and not target:
+        return {'ok':True,'summary':'Storage diagnostic snapshot','diagnostics':diagnostic_snapshot()}
+    if action == 'cleanup_apt_cache' and not target and p.get('allow_apt_refresh') is True:
+        before=shutil.disk_usage('/').free
+        result=proc(['apt-get','clean'],timeout=60)
+        return {'ok':result['ok'],'summary':'APT package cache cleanup','output':redact_logs(result['output']),'bytes_recovered':shutil.disk_usage('/').free-before}
+    if action == 'cleanup_lidarr_cache' and not target and p.get('allow_lidarr_cache_cleanup') is True:
+        root=Path('/opt/arr/config-lidarr/MediaCover')
+        if root.resolve()!=root or not root.is_dir() or os.path.ismount(root):
+            return deny
+        if proc(['docker','inspect','--format','{{.State.Running}}','--','lidarr'],timeout=10)['output'].strip()!='false':
+            return {'ok':False,'summary':'Stop Lidarr first; cache not modified','output':''}
+        if any(x.is_symlink() or os.path.ismount(x) for x in root.rglob('*')):
+            return deny
+        before=shutil.disk_usage('/').free
+        for child in root.iterdir():
+            if child.is_dir(): shutil.rmtree(child)
+            elif child.is_file(): child.unlink()
+        return {'ok':True,'summary':'Lidarr artwork cache removed; database and backups unchanged','bytes_recovered':shutil.disk_usage('/').free-before}
+
+    if action in ('start_container','stop_container') and valid and target in (p.get('restart_containers') or []):
+        result = proc(['docker', 'start' if action=='start_container' else 'stop', '--', target],timeout=90)
+        return {'ok':result['ok'],'summary':action+' '+target,'output':redact_logs(result['output'])}
+    if action == 'schedule_shutdown' and re.fullmatch(r'[0-9]{1,3}',target) and 5 <= int(target) <= 120 and p.get('allow_reboot') is True:
+        return proc(['shutdown','-h','+'+target,'CodePug approved shutdown'],timeout=15)
+    if action == 'mount_recovery' and not target and p.get('allow_mount_recovery') is True:
+        # Never hide local files or mount arbitrary paths requested remotely.
+        mounts = []
+        allowed=p.get('mount_recovery_paths')
+        if not isinstance(allowed,list): return deny
+        for line in Path('/etc/fstab').read_text().splitlines():
+            fields = line.split()
+            if len(fields)>=3 and not line.lstrip().startswith('#') and fields[2] in ('cifs','nfs','nfs4') and fields[1] in allowed:
+                path=Path(fields[1])
+                if path.is_absolute() and str(path)==fields[1] and '..' not in path.parts and str(path)!='/' and not private_path(str(path)):
+                    mounts.append((fields[1],fields[2],fields[0]))
+        if not mounts: return deny
+        for path,fstype,source in mounts:
+            check = proc(['findmnt','-rn','-M',path,'-o','SOURCE,FSTYPE'],timeout=5)
+            if check['ok']:
+                if check['output'].strip().split()==[source,fstype]: continue
+                return {'ok':False,'summary':'Unexpected existing mount; no changes','output':path}
+            if os.path.ismount(path): return deny
+            root = Path(path)
+            if root.resolve()!=root or not root.is_dir(): return deny
+            if any(not x.is_dir() or x.is_symlink() for x in root.rglob('*')):
+                return {'ok':False,'summary':'Local files exist; mount recovery stopped','output':path}
+            result = proc(['mount','--',path],timeout=40)
+            if not result['ok']: return {'ok':False,'summary':'Mount failed','output':redact_logs(result['output'])}
+            verified=proc(['findmnt','-rn','-M',path,'-o','SOURCE,FSTYPE'],timeout=5)
+            if not verified['ok'] or verified['output'].strip().split()!=[source,fstype]: return {'ok':False,'summary':'Mount verification failed','output':path}
+        return {'ok':True,'summary':'Configured NAS mounts restored; container bind mounts may need restart','output':str(mounts)}
     if action == 'maintenance_backup' and not target:
         return maintenance_backup(p)
     if action == 'network_diagnosis' and not target and p.get('allow_network_diagnosis') is True:
@@ -282,6 +632,8 @@ def main():
     if not TOKEN or not NODE or not (HUB.startswith('https://') or HUB.startswith('http://')):
         raise SystemExit('CP_NODE, CP_HUB en CP_TOKEN zijn verplicht')
     packages = None
+    diagnostics = None
+    wol_hardware = []
     next_heartbeat = 0
     next_apt = 0
     while True:
@@ -291,6 +643,10 @@ def main():
                 do_apt = t >= next_apt
                 snap = snapshot(do_apt, packages)
                 packages = snap['packages']
+                if do_apt: wol_hardware = snap.get('wol_interfaces', [])
+                else: snap['wol_interfaces'] = wol_hardware
+                if do_apt: diagnostics = snap.get('diagnostics', {})
+                else: snap['diagnostics'] = diagnostics or {}
                 if do_apt:
                     next_apt = t + 900
                 call('/api/agent/heartbeat', {'snapshot': snap})
