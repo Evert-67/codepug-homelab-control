@@ -181,6 +181,21 @@ function renderNetwork(){
      observations.append(p);
    }
    card.append(heading,info,observations,agents,name,kind,cLabel,iLabel,save,document.createElement('hr'),link,role,attach);
+   const hardware=(d.agents||[]).flatMap(a=>(current.nodes?.[a.node]?.wol_interfaces||[]));
+   if(hardware.length){
+     const p=document.createElement('p');
+     p.textContent='WoL hardware: '+hardware.map(x=>x.interface+': '+(x.magic_enabled?'actief':x.magic_supported?'ondersteund, niet actief':'niet ondersteund')).join(', ');
+     card.append(p);
+   }
+   const senders=Object.entries(current.nodes||{}).filter(([node,n])=>!n.offline&&(n.wol_targets||[]).includes(d.mac)&&['standard','extended'].includes(current.profiles?.[node]));
+   const online=(d.agents||[]).some(a=>current.nodes?.[a.node]&&!current.nodes[a.node].offline);
+   if(!d.ignored&&!online&&senders.length){
+     const sender=document.createElement('select');
+     for(const [node] of senders)sender.add(new Option(node,node));
+     const wake=document.createElement('button');wake.className='ghost';wake.textContent='Wake-on-LAN aanvragen';
+     wake.onclick=async()=>{wake.disabled=true;try{await api('/api/requests',{node:sender.value,action:'wake_on_lan',target:d.mac,reason:'Inschakelen '+d.label});await refresh();}catch(e){error(e.message);}finally{wake.disabled=false;}};
+     card.append(sender,wake);
+   }
    return card;
  });
  $('network-devices').replaceChildren(sync,...rows);
