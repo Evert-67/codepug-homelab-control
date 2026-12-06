@@ -99,18 +99,19 @@ def memory():
 
 
 def docker_status():
-    r = proc(['docker', 'ps', '-a', '--format', '{{json .}}'], timeout=12, limit=None)
+    compose_keys = ('project','service','project.working_dir','project.config_files','depends_on')
+    # Query specific labels individually: Docker's comma-separated Labels field
+    # is ambiguous when a dependency or config-file label contains commas.
+    fields = ['"'+key+'":{{json .'+key+'}}' for key in ('Names','Image','State','Status')]
+    fields += ['"'+key+'":{{json (.Label "com.docker.compose.'+key+'")}}' for key in compose_keys]
+    r = proc(['docker', 'ps', '-a', '--format', '{'+','.join(fields)+'}'], timeout=12, limit=None)
     if not r['ok']:
         return {'error': r.get('stderr') or r['output'][-300:], 'containers': []}
     out = []
     for line in r['output'].splitlines():
         try:
             val = json.loads(line)
-            labels = {}
-            for label in str(val.get('Labels') or '').split(','):
-                key, sep, value = label.partition('=')
-                if sep and key.startswith('com.docker.compose.'):
-                    labels[key.removeprefix('com.docker.compose.')] = value[:500]
+            labels = {key: val[key][:500] for key in compose_keys if isinstance(val.get(key),str) and val[key]}
             status = str(val.get('Status', ''))
             health = re.search(r'\((healthy|unhealthy|health: starting)\)', status)
             out.append({'name': val.get('Names', ''), 'image': val.get('Image', ''),
