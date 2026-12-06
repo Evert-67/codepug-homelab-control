@@ -280,6 +280,30 @@ class NetAlertXTests(unittest.TestCase):
                 self.assertEqual(row['ok'],0)
                 self.assertEqual(row['count'],1)
 
+class WakeOnLanTests(unittest.TestCase):
+    def test_exact_magic_packet_and_authorized_destination(self):
+        mac='02:11:22:33:44:55'
+        policy={'wol_targets':{mac:'10.0.0.255'}}
+        with patch.object(agent.socket,'socket') as factory:
+            sock=factory.return_value.__enter__.return_value
+            self.assertTrue(agent.execute('wake_on_lan',mac,policy)['ok'])
+            sock.sendto.assert_called_once_with(bytes([255])*6+bytes.fromhex(mac.replace(':',''))*16,('10.0.0.255',9))
+        with patch.object(agent.socket,'socket') as factory:
+            self.assertFalse(agent.execute('wake_on_lan','02:11:22:33:44:66',policy)['ok'])
+            factory.assert_not_called()
+
+    def test_reject_invalid_mac_and_destination(self):
+        for mac in ('00:00:00:00:00:00','ff:ff:ff:ff:ff:ff','01:11:22:33:44:55','invalid'):
+            self.assertFalse(agent.valid_wol_mac(mac))
+        mac='02:11:22:33:44:55'
+        for ip in ('127.0.0.1','224.0.0.1','0.0.0.0','invalid'):
+            self.assertEqual(agent.wol_targets({'wol_targets':{mac:ip}}),{})
+
+    def test_send_failure_is_not_boot_success(self):
+        mac='02:11:22:33:44:55'
+        with patch.object(agent.socket,'socket',side_effect=OSError('network unavailable')):
+            self.assertFalse(agent.wake_device(mac,{'wol_targets':{mac:'10.0.0.255'}})['ok'])
+
 
 class V11Tests(unittest.TestCase):
     def test_inventory_long_output(self):
