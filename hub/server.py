@@ -10,6 +10,8 @@ import re
 import secrets
 import sqlite3
 import time
+import threading
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,6 +100,15 @@ def init_db():
             PRIMARY KEY(plan_id,position)
         );
         CREATE TABLE IF NOT EXISTS profile_jobs (job_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS netalertx_observations (
+            mac TEXT NOT NULL, instance TEXT NOT NULL, name TEXT NOT NULL,
+            vendor TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+            ip TEXT NOT NULL, synced_at INTEGER NOT NULL,
+            PRIMARY KEY(mac,instance)
+        );
+        CREATE TABLE IF NOT EXISTS netalertx_sync (
+            instance TEXT PRIMARY KEY, synced_at INTEGER NOT NULL, ok INTEGER NOT NULL, count INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS devices (
             id TEXT PRIMARY KEY, label TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '',
             mac TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'unknown',
@@ -156,8 +167,86 @@ def network_devices():
         for r in c.execute('SELECT * FROM devices ORDER BY ignored,label'):
             d=dict(r)
             d['agents']=[dict(a) for a in c.execute('SELECT node,role FROM device_agents WHERE device_id=?',(d['id'],))]
+            d['netalertx']=[dict(x) for x in c.execute('SELECT * FROM netalertx_observations WHERE mac=? ORDER BY instance',(d['mac'],))]
             result.append(d)
         return result
+
+
+
+class NoNetAlertXRedirect(HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        raise ValueError('NetAlertX redirect refused')
+
+
+def netalertx_instances():
+    # Deployment-owned configuration; never accepted from MCP or remote agents.
+    raw=json.loads(os.getenv('NETALERTX_INSTANCES_JSON','[]'))
+    if not isinstance(raw,list) or len(raw)>10: raise ValueError('Invalid NetAlertX configuration')
+    seen=set()
+    for cfg in raw:
+        if not isinstance(cfg,dict): raise ValueError('Invalid NetAlertX instance')
+        name=cfg.get('name','');url=cfg.get('url','');token=cfg.get('token','')
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',name) or name in seen: raise ValueError('Invalid NetAlertX name')
+        if not isinstance(url,str) or not isinstance(token,str) or not token or len(token)>4096 or any(ord(x)<32 for x in token): raise ValueError('Invalid NetAlertX credentials')
+        u=urlsplit(url)
+        if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ('','/'): raise ValueError('Invalid NetAlertX API origin')
+        if u.scheme=='http' and cfg.get('allow_http') is not True: raise ValueError('HTTP requires explicit local opt-in')
+        seen.add(name)
+    return raw
+
+
+def import_netalertx(c,instance,payload):
+    if not isinstance(payload,dict) or payload.get('success') is not True or not isinstance(payload.get('devices'),list):
+        raise ValueError('Unexpected NetAlertX response')
+    rows=payload['devices']
+    if len(rows)>10000: raise ValueError('Too many NetAlertX devices')
+    stamp=now();count=0
+    c.execute('DELETE FROM netalertx_observations WHERE instance=?',(instance,))
+    for item in rows:
+        if not isinstance(item,dict): continue
+        mac=str(item.get('devMAC') or item.get('devMac') or '').lower()
+        if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac) or mac=='00:00:00:00:00:00' or int(mac[:2],16)&1: continue
+        ip=str(item.get('devIP') or item.get('devLastIP') or '')
+        try: ip=str(ipaddress.ip_address(ip))
+        except ValueError: ip=''
+        name=str(item.get('devName') or ip or mac)[:100]
+        kind=str(item.get('devType') or '')[:80]
+        vendor=str(item.get('devVendor') or '')[:100]
+        status=str(item.get('devStatus') or 'unknown')[:40]
+        # Never overwrite owner's label, candidate, ignore flag, or agent links.
+        c.execute("""INSERT INTO devices(id,label,ip,mac,seen_at,source) VALUES(?,?,?,?,0,'netalertx')
+                     ON CONFLICT(mac) WHERE mac!='' DO NOTHING""",(secrets.token_hex(12),name,ip,mac))
+        c.execute('INSERT OR REPLACE INTO netalertx_observations VALUES(?,?,?,?,?,?,?,?)',(mac,instance,name,vendor,kind,status,ip,stamp))
+        count+=1
+    c.execute('INSERT OR REPLACE INTO netalertx_sync VALUES(?,?,1,?)',(instance,stamp,count))
+    return count
+
+
+def sync_netalertx(cfg):
+    name=cfg['name']
+    try:
+        req=Request(cfg['url'].rstrip('/')+'/devices',headers={'Authorization':'Bearer '+cfg['token'],'Accept':'application/json'})
+        with build_opener(NoNetAlertXRedirect()).open(req,timeout=10) as response:
+            data=response.read(4*1024*1024+1)
+        if len(data)>4*1024*1024: raise ValueError('Response too large')
+        payload=json.loads(data)
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            import_netalertx(c,name,payload)
+            c.commit()
+    except Exception:
+        # Keep previous successful observations. Do not log URLs or credentials.
+        with db() as c:
+            c.execute('INSERT INTO netalertx_sync VALUES(?,?,0,0) ON CONFLICT(instance) DO UPDATE SET ok=0',(name,now()))
+
+
+def netalertx_worker():
+    while True:
+        try:
+            for cfg in netalertx_instances(): sync_netalertx(cfg)
+        except Exception:
+            print('NetAlertX configuration or sync failed',flush=True)
+        time.sleep(300)
 
 
 def ensure_legacy_devices():
@@ -403,10 +492,11 @@ def view_state():
         rollouts = rollout_state(c)
         plans = plans_state(c)
         profiles = {name:profile_for(c,name) for name in nodes}
+        netalertx=[dict(x) for x in c.execute('SELECT * FROM netalertx_sync ORDER BY instance')]
     for n in nodes.values():
         n['offline'] = now() - n['last_seen'] > 180
     ensure_legacy_devices()
-    return {'generated_at': now(), 'devices':network_devices(), 'nodes': nodes, 'jobs': jobs, 'events': events,
+    return {'generated_at': now(), 'devices':network_devices(), 'netalertx':netalertx, 'nodes': nodes, 'jobs': jobs, 'events': events,
             'rollouts':rollouts, 'plans':plans, 'profiles':profiles, 'actions': list(ACTIONS), 'version':VERSION, 'mcp_tools': MCP_TOOLS}
 
 
@@ -775,6 +865,8 @@ def run():
         raise SystemExit('Voer eerst bootstrap.py uit; .env mist vereiste waarden.')
     init_db()
     ensure_legacy_devices()
+    if os.getenv('NETALERTX_INSTANCES_JSON'):
+        threading.Thread(target=netalertx_worker,daemon=True,name='netalertx-sync').start()
     server = ThreadingHTTPServer(('0.0.0.0', PORT), HubHandler)
     print('CodePug Homelab Control hub gestart op poort', PORT, flush=True)
     server.serve_forever()
