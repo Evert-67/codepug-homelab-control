@@ -521,6 +521,7 @@ def main():
         raise SystemExit('CP_NODE, CP_HUB en CP_TOKEN zijn verplicht')
     packages = None
     diagnostics = None
+    wol_hardware = []
     next_heartbeat = 0
     next_apt = 0
     while True:
@@ -530,6 +531,8 @@ def main():
                 do_apt = t >= next_apt
                 snap = snapshot(do_apt, packages)
                 packages = snap['packages']
+                if do_apt: wol_hardware = snap.get('wol_interfaces', [])
+                else: snap['wol_interfaces'] = wol_hardware
                 if do_apt: diagnostics = snap.get('diagnostics', {})
                 else: snap['diagnostics'] = diagnostics or {}
                 if do_apt:
