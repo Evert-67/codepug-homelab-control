@@ -9,6 +9,7 @@ import subprocess
 import time
 import tempfile
 import stat
+import heapq
 from pathlib import Path
 from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
@@ -243,7 +244,7 @@ def execute(action, target, current_policy=None):
 
 
 SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
-EXTRA_ACTIONS = ('disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
+EXTRA_ACTIONS = ('file_inventory','disk_diagnosis','cleanup_apt_cache','cleanup_lidarr_cache','start_container','stop_container','schedule_shutdown','mount_recovery','docker_image_check','docker_update','service_status','service_restart','network_diagnosis','schedule_reboot','maintenance_backup')
 
 
 def maintenance_backup(p, extra=()):
@@ -275,11 +276,51 @@ def maintenance_backup(p, extra=()):
         return {'ok':False,'summary':'Configuratieback-up mislukt','output':str(e)[:300]}
 
 
+FILE_ROOTS = {'sab-complete':'/opt/sabnzbd/complete','downloads':'/mnt/nas/Downloads','lidarr-artwork':'/opt/arr/config-lidarr/MediaCover'}
+
+def file_inventory(target):
+    """Bounded read-only metadata inventory; never follow links or cross filesystems."""
+    root=Path(FILE_ROOTS[target])
+    if root.resolve()!=root or not root.is_dir():
+        return {'ok':False,'summary':'Map ontbreekt of is een symlink'}
+    started=time.monotonic()
+    device=root.stat().st_dev
+    count=0; total=0; largest=[]; incomplete=False; errors=0
+    pending=[root]
+    while pending:
+        if count>=50000 or time.monotonic()-started>15:
+            incomplete=True;break
+        directory=pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count+=1
+                    if count>50000 or time.monotonic()-started>15:
+                        incomplete=True;break
+                    try:
+                        info=entry.stat(follow_symlinks=False)
+                        if info.st_dev!=device or entry.is_symlink(): continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if not os.path.ismount(entry.path): pending.append(Path(entry.path))
+                        elif stat.S_ISREG(info.st_mode):
+                            total+=info.st_size
+                            item=(info.st_size,str(Path(entry.path).relative_to(root))[:500])
+                            if len(largest)<30: heapq.heappush(largest,item)
+                            elif item>largest[0]: heapq.heapreplace(largest,item)
+                    except OSError: errors+=1
+        except OSError: errors+=1
+    return {'ok':True,'summary':'Bestandsinventarisatie (alleen metadata)','root':str(root),
+            'entries_examined':count,'logical_bytes':total,'partial':incomplete or bool(errors),
+            'errors':errors,'largest':[{'bytes':n,'relative_path':p} for n,p in sorted(largest,reverse=True)]}
+
+
 def extra_execute(action, target, p):
     deny = {'ok':False,'summary':'Geblokkeerd door lokale agent-allowlist','output':''}
     valid = bool(SAFE_NAME.fullmatch(target))
 
 
+    if action == 'file_inventory' and NODE=='EB-UBU-ARR' and target in FILE_ROOTS:
+        return file_inventory(target)
     if action == 'disk_diagnosis' and not target:
         return {'ok':True,'summary':'Storage diagnostic snapshot','diagnostics':diagnostic_snapshot()}
     if action == 'cleanup_apt_cache' and not target and p.get('allow_apt_refresh') is True:
