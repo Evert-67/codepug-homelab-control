@@ -196,6 +196,13 @@ def homelab_request_wake_on_lan(mac: str, sender: str = '') -> dict:
     return hub('/api/mcp/request',{'node':sender or candidates[0],'action':'wake_on_lan','target':mac,'reason':'Wake-on-LAN requested; verify startup separately'})
 
 
+@mcp.tool()
+def homelab_request_file_copy(node: str, source: str, destination: str) -> dict:
+    """Request a verified single-file copy between locally authorized storage roots. Always requires owner approval. Never overwrites or deletes original."""
+    import json
+    return hub('/api/mcp/request',{'node':node,'action':'file_copy','target':json.dumps({'source':source,'destination':destination},ensure_ascii=False),'reason':'Verified file copy; retain original'})
+
+
 if __name__ == '__main__':
     mcp.run(transport='streamable-http', host='0.0.0.0', port=8781,
             stateless_http=True, json_response=True)
