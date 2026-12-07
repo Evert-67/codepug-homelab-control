@@ -8,3 +8,6 @@
 
 .release-hash{overflow-wrap:anywhere;font-family:monospace;}
 #release-plans .panel{margin-top:1rem;}
+
+/* Docker project overview */
+.docker-project{margin-block:1rem;padding:1rem;border:1px solid var(--border,#475569);border-radius:12px}.docker-project h3{margin:0 0 .4rem}.docker-project h3 small{font-weight:400}.docker-actions{display:flex;flex-wrap:wrap;gap:.4rem}.docker-actions button:disabled{opacity:.45;cursor:not-allowed}.docker-project td{vertical-align:top}.docker-project td small{overflow-wrap:anywhere}
