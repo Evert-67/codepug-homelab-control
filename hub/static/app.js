@@ -23,7 +23,18 @@ function renderInventory(){
   const rows=Object.entries(current.nodes||{}).flatMap(([name,n])=>(n.docker?.containers||[]).map(c=>({...c,node:name,offline:n.offline})));
   const issue=c=>c.state!=='running'||/unhealthy/i.test(c.status||'');
   const shown=rows.filter(c=>[c.node,c.name,c.image,c.compose?.project,c.compose?.service].join(' ').toLowerCase().includes(q)&&(filter==='all'||(filter==='issues'?issue(c):c.state==='running'))).sort((a,b)=>String(a[sort==='server'?'node':sort]||'').localeCompare(String(b[sort==='server'?'node':sort]||'')));
-  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><div class="scroll"><table><thead><tr><th>Server</th><th>Container</th><th>Image</th><th>Status</th><th>Compose</th><th>Actie</th></tr></thead><tbody>${shown.map(c=>`<tr><td>${esc(c.node)}</td><td>${esc(c.name)}</td><td>${esc(c.image)}</td><td>${esc(c.status)} · ${esc(c.health||'onbekend')}${c.offline?' (verouderd)':''}</td><td>${esc(c.compose?.project||'—')} / ${esc(c.compose?.service||'—')}<details><summary>Details</summary>${esc(c.compose?.['project.working_dir']||'')} · ${esc(c.compose?.['project.config_files']||'')}<p>Afhankelijkheden: ${esc(c.compose?.depends_on||'onbekend')}</p><p>Netwerken: ${esc((c.networks||[]).join(', '))}</p></details></td><td><button class="smallbtn" data-log="${esc(c.name)}" data-node="${esc(c.node)}">Logs aanvragen</button></td></tr>`).join('')}</tbody></table></div>`;
+  const groups=new Map();
+  for(const c of shown){
+    const project=c.compose?.project||'Losse containers';
+    const key=JSON.stringify([c.node,project]);
+    if(!groups.has(key))groups.set(key,{node:c.node,project,items:[]});
+    groups.get(key).items.push(c);
+  }
+  const actions=c=>[['start_container','Starten'],['stop_container','Stoppen'],['restart_container','Herstarten'],['docker_logs','Logs'],['docker_image_check','Update controleren']].map(([a,label])=>{
+    const blocked=c.offline||((current.profiles?.[c.node]||'read')==='read'&&['start_container','stop_container','restart_container'].includes(a))||(a==='start_container'&&c.state==='running')||(['stop_container','restart_container'].includes(a)&&!['running','restarting'].includes(c.state));
+    return `<button type="button" class="smallbtn" data-container-action="${a}" data-node="${esc(c.node)}" data-container="${esc(c.name)}" ${blocked?'disabled':''}>${label}</button>`;
+  }).join(' ');
+  $('inventory').innerHTML=`<p class="muted">${shown.length} / ${rows.length} containers · laatst ontvangen status</p><p class="muted">Kies een actie bij een container. Lokale agentrechten blijven gelden. Verwijderen is nog niet beschikbaar.</p>${[...groups.values()].map(g=>`<section class="docker-project"><h3>${esc(g.project)} <small>· ${esc(g.node)}</small></h3><p class="muted">${g.items.filter(c=>c.state==='running').length}/${g.items.length} actief (huidig filter)</p><div class="scroll"><table><thead><tr><th>Container</th><th>Status</th><th>Acties</th></tr></thead><tbody>${g.items.map(c=>`<tr><td><b>${esc(c.name)}</b><br><small>${esc(c.image)}</small><details><summary>Afhankelijkheden en netwerken</summary><p>${esc(c.compose?.depends_on||'Onbekend')}</p><p>${esc((c.networks||[]).join(', '))}</p><p>${esc(c.compose?.['project.working_dir']||'')}</p></details></td><td>${esc(c.status)}${c.offline?' (verouderd)':''}</td><td><div class="docker-actions">${actions(c)}</div></td></tr>`).join('')}</tbody></table></div></section>`).join('')||'<p>Geen containers gevonden.</p>'}`;
 }
 function renderDetail(){
   const n=current.nodes[detailNode]; $('server-detail').classList.toggle('hidden',!n); $('server-cards').classList.toggle('hidden',!!n); if(!n)return;
@@ -117,7 +128,7 @@ $('login-form').addEventListener('submit',async ev=>{ev.preventDefault();try{con
 $('logout').addEventListener('click',async()=>{try{await api('/api/logout',{});}catch(e){}csrf='';$('login-layer').classList.remove('hidden');});
 $('refresh').addEventListener('click',refresh);
 $('action').addEventListener('change',()=>{$('target-field').classList.toggle('hidden',!targetActions.includes($('action').value));});$('action').addEventListener('change',()=>{$('target-label').textContent=['schedule_reboot','schedule_shutdown'].includes($('action').value)?'Minuten vanaf uitvoering (5–120)':$('action').value.startsWith('service_')?'Exacte servicenaam (.service)':$('action').value==='file_inventory'?'Absolute directory (bijv. /var/lib/docker)':'Exacte containernaam';});$('action').dispatchEvent(new Event('change'));
-$('submit-request').addEventListener('click',async()=>{const action=$('action').value;try{await api('/api/requests',{node:$('node').value,action,target:targetActions.includes(action)?$('target').value.trim():'',reason:$('reason').value.trim()});$('reason').value='';await refresh();}catch(e){error(e.message);}});
+$('submit-request').addEventListener('click',async()=>{const action=$('action').value;if(['start_container','stop_container','restart_container','docker_update'].includes(action)&&!confirm('Controleer server '+$('node').value+' en container '+$('target').value+'. Deze actie kan direct starten afhankelijk van het serverprofiel. Doorgaan?'))return;try{await api('/api/requests',{node:$('node').value,action,target:targetActions.includes(action)?$('target').value.trim():'',reason:$('reason').value.trim()});$('reason').value='';await refresh();}catch(e){error(e.message);}});
 $('pending').addEventListener('click',async e=>{const b=e.target.closest('button[data-decision]');if(!b)return;const yes=b.dataset.decision==='approve';if(yes&&!confirm('Deze opdracht echt goedkeuren? De agent kan direct beginnen.'))return;try{await api('/api/requests/'+b.dataset.id+'/'+b.dataset.decision,{});await refresh();}catch(e){error(e.message);}});
 const prompts=[
   ['Controle registreren','Voer een gezondheidscontrole uit en registreer een korte samenvatting met homelab_report_check. Wijzig geen servers.'],
@@ -134,7 +145,13 @@ $('prompt-cards').addEventListener('click',async e=>{const b=e.target.closest('[
 for(const id of ['docker-search','docker-filter','docker-sort'])$(id).addEventListener('input',renderInventory);
 $('server-cards').addEventListener('click',e=>{const b=e.target.closest('[data-server]');if(b)location.hash='servers/'+encodeURIComponent(b.dataset.server);});
 $('server-detail').addEventListener('click',e=>{if(e.target.id==='detail-docker'){$('docker-search').value=detailNode;renderInventory();location.hash='docker';}});
-$('inventory').addEventListener('click',e=>{const b=e.target.closest('[data-log]');if(b){$('node').value=b.dataset.node;$('action').value='docker_logs';$('action').dispatchEvent(new Event('change'));$('target').value=b.dataset.log;location.hash='requests';}});
+$('inventory').addEventListener('click',e=>{
+  const b=e.target.closest('[data-container-action]');if(!b||b.disabled)return;
+  const {node,container,containerAction:action}=b.dataset;
+  const n=current.nodes?.[node];if(!n||n.offline||!n.docker?.containers?.some(c=>c.name===container)){error('Containerstatus verouderd. Vernieuw eerst.');return;}
+  $('node').value=node;$('action').value=action;$('action').dispatchEvent(new Event('change'));$('target').value=container;
+  $('reason').value='';location.hash='requests';
+});
 $('audit-search').addEventListener('input',renderAudit);
 $('audit-export').addEventListener('click',()=>{const blob=new Blob([JSON.stringify({generated_at:current.generated_at,events:current.events,jobs:current.jobs},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='codepug-audit.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
 window.addEventListener('hashchange',route);route();
