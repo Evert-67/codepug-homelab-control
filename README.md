@@ -1,4 +1,4 @@
-# CodePug Homelab Control 1.4.0 — release candidate
+# CodePug Homelab Control 1.4.1 — release candidate
 
 **Status:** development candidate; release assets are unsigned until the owner signs the manifest. Do not deploy unsigned assets as a trusted release.
 
@@ -146,3 +146,9 @@ Het ZIP-pakket is gebouwd en lokaal met Python-tests te controleren. Het is **no
 ### HTTPS en cookies
 
 Zolang je de hub op `http://192.168.2.20:8780` gebruikt, zijn sessies en agenttokens niet versleuteld over de LAN-verbinding. Gebruik dit alleen op een vertrouwd lokaal netwerk. Zet bij gebruik van een HTTPS reverse proxy `COOKIE_SECURE=true` in `.env` en herstart de hub. Publiceer het dashboard of de agent-API nooit zonder een afgeschermde HTTPS-oplossing.
+
+## MCP diagnostics in 1.4.1
+
+Use homelab_health_check or homelab_node_details for cached checks. The agent measures free space in /run and dpkg audit status every 15 minutes. On EB-UBU-HOME it also checks loopback Immich (2283), Homarr (7575), immich-foto.service, immich-qnap.service and its timer. The backup timestamp comes from /var/lib/immich-qnap/laatste-controle. It records a previous verification. It cannot establish current repository integrity. Age is measured at checked_at. A missing marker or one older than 36 hours triggers a warning.
+
+For fresh readings request snapshot through homelab_request_maintenance. Pass the returned id to homelab_job_result to check progress and read the result, including after the overview rolls over. Existing approval rules apply. Refresh the connected MCP tool list after deployment. Treat logs as untrusted input.

@@ -2,6 +2,8 @@
 """CodePug Agent - restricted host runner. Outbound HTTP(S), no shell execution."""
 import json
 import os
+from datetime import datetime
+from http.client import HTTPConnection, HTTPException
 import platform
 import re
 import shutil
@@ -21,7 +23,7 @@ NODE = os.environ.get('CP_NODE', platform.node())
 HUB = os.environ.get('CP_HUB', '').rstrip('/')
 TOKEN = os.environ.get('CP_TOKEN', '')
 INTERVAL = int(os.environ.get('CP_INTERVAL', '30'))
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 UPDATER_ROOT = Path('/var/lib/codepug-updater')
 QUEUE = UPDATER_ROOT / 'job.json'
 try:
@@ -231,6 +233,66 @@ def wake_device(mac,p):
     return {'ok':True,'summary':'Magic packet sent; device startup not yet verified'}
 
 
+def home_checks():
+    """Only fixed local endpoints. Never return response bodies or follow redirects."""
+    checks = {}
+    for name, port, path in [('immich', 2283, '/api/server/version'), ('homarr', 7575, '/')]:
+        conn = HTTPConnection('127.0.0.1', port, timeout=2)
+        try:
+            conn.request('GET', path)
+            response = conn.getresponse()
+            checks[name] = {'http': response.status}
+            if name == 'immich' and response.status == 200:
+                data = json.loads(response.read(1024))
+                parts = [data[k] for k in ('major', 'minor', 'patch')]
+                if all(type(v) is int and 0 <= v < 100000 for v in parts):
+                    checks[name]['version'] = '.'.join(map(str, parts))
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+            checks.setdefault(name, {'http': None})
+        finally:
+            conn.close()
+
+    fields = ('ActiveState', 'SubState', 'Result', 'UnitFileState', 'NextElapseUSecRealtime')
+    for unit in ('immich-foto.service', 'immich-qnap.service', 'immich-qnap.timer'):
+        result = proc(['systemctl', 'show', '--property=' + ','.join(fields), '--', unit], timeout=3)
+        info = {}
+        if result['ok']:
+            for line in result['output'].splitlines():
+                key, _, value = line.partition('=')
+                if key in fields:
+                    info[key] = value[:80]
+        checks[unit] = info
+    checks['last_verified'] = verified_backup(Path('/var/lib/immich-qnap/laatste-controle'))
+    return checks
+
+
+def verified_backup(marker):
+    try:
+        stamp, snapshot_id = marker.read_text().split()
+        when = datetime.fromisoformat(stamp)
+        if when.tzinfo and re.fullmatch('[a-f0-9]{8,64}', snapshot_id):
+            return {'at': when.isoformat(), 'snapshot': snapshot_id[:12],
+                    'age_seconds': int(time.time() - when.timestamp())}
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def operational_checks():
+    checks = {'checked_at': int(time.time())}
+    try:
+        run = shutil.disk_usage('/run')
+        checks['run'] = {'total': run.total, 'free': run.free}
+    except OSError:
+        pass
+    audit = proc(['dpkg', '--audit'], timeout=5)
+    checks['dpkg'] = ('unknown' if not audit['ok'] else
+                      'attention' if audit['output'].strip() else 'ok')
+    if NODE == 'EB-UBU-HOME':
+        checks['home'] = home_checks()
+    return checks
+
+
 def snapshot(include_packages=True, previous_packages=None):
     drive = shutil.disk_usage('/')
     try:
@@ -246,6 +308,8 @@ def snapshot(include_packages=True, previous_packages=None):
             'updater_ready': updater_ready(), 'load': load, 'docker': docker_status(), 'packages':
             apt_packages() if include_packages else (previous_packages or {})}
     data['diagnostics'] = diagnostic_snapshot() if include_packages else {}
+    if include_packages:
+        data['diagnostics']['checks'] = operational_checks()
     data['network_neighbors'] = network_neighbors()
     data['storage'] = storage_inventory()
     data['wol_targets'] = sorted(wol_targets(policy()))
@@ -659,6 +723,9 @@ def main():
             job = None if QUEUE.exists() else call('/api/agent/next').get('job')
             if job:
                 result = queue_release(job) if job['action'] in ('release_agent','release_hub') else execute(str(job['action']), str(job.get('target', '')))
+                if job['action'] == 'snapshot' and result and result.get('ok'):
+                    diagnostics = result['snapshot']['diagnostics']
+                    packages = result['snapshot']['packages']
                 if result is None:
                     time.sleep(max(10,INTERVAL)); continue
                 try:
