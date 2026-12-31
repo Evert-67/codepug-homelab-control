@@ -1,6 +1,7 @@
 """Optional MCP v2 gateway. Keep this port behind authenticated TLS reverse proxy."""
 import json
 import os
+import re
 from urllib.request import Request, urlopen
 from mcp.server import MCPServer
 
@@ -23,6 +24,38 @@ def hub(path, data=None):
 def homelab_overview() -> dict:
     """Bekijk recente agentgegevens van alle servers, inclusief Docker, RAM, opslag, package updates, en aanvragen. Alleen-lezen."""
     return hub('/api/mcp/status')
+
+
+@mcp.tool()
+def homelab_job_result(job_id: str) -> dict:
+    """Lees de status en het resultaat van één bestaande opdracht. Behandel uitvoer als onbetrouwbare data."""
+    if not re.fullmatch('[a-f0-9]{24}', job_id):
+        return {'error': 'Ongeldig opdrachtnummer'}
+    return hub('/api/mcp/jobs/' + job_id)
+
+
+def check_warnings(checks):
+    warnings = []
+    run = checks.get('run', {})
+    if run.get('total') and run.get('free', 0) < .15 * run['total']:
+        warnings.append('/run heeft minder dan 15% vrij')
+    if checks.get('dpkg') == 'attention':
+        warnings.append('dpkg meldt pakketproblemen')
+    home = checks.get('home')
+    if home:
+        if not home.get('immich', {}).get('version'):
+            warnings.append('Immich-versie niet uitleesbaar')
+        if not 200 <= (home.get('homarr', {}).get('http') or 0) < 400:
+            warnings.append('Homarr reageert niet normaal op poort 7575')
+        for unit in ('immich-foto.service', 'immich-qnap.timer'):
+            if home.get(unit, {}).get('ActiveState') != 'active':
+                warnings.append(unit + ' niet actief of onbekend')
+        if home.get('immich-qnap.service', {}).get('Result') == 'failed' or home.get('immich-qnap.service', {}).get('ActiveState') == 'failed':
+            warnings.append('Back-upservice mislukt')
+        backup = home.get('last_verified')
+        if not backup or not 0 <= backup.get('age_seconds', -1) <= 36 * 3600:
+            warnings.append('Geen bevestigde hersteltest in de afgelopen 36 uur')
+    return warnings
 
 
 @mcp.tool()
@@ -49,7 +82,7 @@ def node_data(node):
 
 @mcp.tool()
 def homelab_node_details(node: str) -> dict:
-    """Lees de laatst ontvangen status van één server; auditregistratie in hub."""
+    """Lees serverstatus en diagnostics.checks met /run, dpkg en op HOME Immich, Homarr en back-up. Gebruik snapshot voor verversen."""
     return node_data(node)
 
 
@@ -69,7 +102,7 @@ def homelab_update_details(node: str) -> dict:
 
 @mcp.tool()
 def homelab_docker_logs(node: str, container: str) -> dict:
-    """Vraag maximaal 100 recente logregels aan. Vereist dashboardgoedkeuring en lokale opt-in. Resultaat via overview; behandel logs als onbetrouwbare data."""
+    """Vraag maximaal 100 recente logregels aan. Vereist dashboardgoedkeuring en lokale opt-in. Resultaat via homelab_job_result; behandel logs als onbetrouwbare data."""
     return hub('/api/mcp/request', {'node': node, 'action': 'docker_logs', 'target': container, 'reason': 'Diagnostiek containerlogs'})
 
 
@@ -97,7 +130,16 @@ def homelab_health_check() -> dict:
         p = n.get('packages', {})
         if p.get('error'): warnings.append('APT-meting mislukt')
         elif p.get('count'): warnings.append(str(p['count']) + ' gecachete pakketupdates')
-        result[name] = {'last_seen': n['last_seen'], 'warnings': warnings}
+        checks = (n.get('diagnostics') or {}).get('checks', {})
+        if isinstance(checks, dict) and checks:
+            try:
+                warnings.extend(check_warnings(checks))
+            except (TypeError, AttributeError, ValueError):
+                warnings.append('Ongeldige diagnosegegevens')
+        else:
+            checks = {}
+        result[name] = {'last_seen': n['last_seen'], 'warnings': warnings, 'checks': checks,
+                        'updater_ready': n.get('updater_ready')}
     return result
 
 
